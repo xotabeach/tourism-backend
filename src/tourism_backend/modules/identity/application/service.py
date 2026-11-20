@@ -287,6 +287,7 @@ async def verify_otp(
             status_code=400,
         )
 
+    # Serialize attempts and consumption of the same one-time challenge.
     result = await session.execute(
         select(AuthOtpChallenge)
         .where(
@@ -296,9 +297,10 @@ async def verify_otp(
         )
         .order_by(AuthOtpChallenge.created_at.desc())
         .limit(1)
+        .with_for_update()
     )
     challenge = result.scalar_one_or_none()
-    if challenge is None:
+    if challenge is None or challenge.expires_at <= datetime.now(UTC):
         raise AppError(
             code="otp_invalid",
             message="Invalid or expired code",
@@ -699,6 +701,7 @@ async def verify_phone_change(
     if user is None:
         raise AppError(code="unauthorized", message="Authentication required", status_code=401)
 
+    # Serialize attempts and consumption of the same one-time challenge.
     result = await session.execute(
         select(AuthPhoneChangeChallenge)
         .where(
@@ -709,9 +712,10 @@ async def verify_phone_change(
         )
         .order_by(AuthPhoneChangeChallenge.created_at.desc())
         .limit(1)
+        .with_for_update()
     )
     challenge = result.scalar_one_or_none()
-    if challenge is None:
+    if challenge is None or challenge.expires_at <= datetime.now(UTC):
         raise AppError(
             code="otp_invalid",
             message="Invalid or expired code",
