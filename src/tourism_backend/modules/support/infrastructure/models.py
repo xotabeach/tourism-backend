@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from tourism_backend.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -48,3 +48,16 @@ class SupportMessage(Base, UUIDPrimaryKeyMixin):
         nullable=False,
         default=lambda: datetime.now(UTC),
     )
+
+
+class SupportAlert(Base):
+    """One delivery record per ticket; no user content is copied here."""
+
+    __tablename__ = "support_alerts"
+
+    ticket_id: Mapped[UUID] = mapped_column(
+        ForeignKey("support_tickets.id", ondelete="CASCADE"), primary_key=True
+    )
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

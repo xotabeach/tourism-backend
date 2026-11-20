@@ -76,8 +76,11 @@ async def create_ticket(
     payload: SupportTicketCreateIn,
     session: DbSession,
     user_id: CurrentUserId,
+    settings: SettingsDep,
 ) -> SupportTicketOut:
-    return await support_service.create_ticket(session, user_id, payload)
+    return await support_service.create_ticket(
+        session, user_id, payload, queue_alert=settings.support_alert_channel != "off"
+    )
 
 
 @router.get("/tickets", response_model=SupportTicketListOut)

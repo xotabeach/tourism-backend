@@ -177,6 +177,17 @@ class Settings(BaseSettings):
 
     # Separate help index, same MiniLM provider/weights as RAG. Opt-in only
     # after publication, indexing and a retrieval-quality check. Never use hash-v1.
+    support_alert_channel: Literal["off", "telegram", "email"] = "off"
+    support_alert_admin_origin: str = ""
+    support_alert_bot_token: SecretStr | None = None
+    support_alert_chat_id: str = ""
+    support_alert_smtp_host: str = ""
+    support_alert_smtp_port: int = Field(default=465, ge=1, le=65535)
+    support_alert_smtp_user: str = ""
+    support_alert_smtp_password: SecretStr | None = None
+    support_alert_email_from: str = ""
+    support_alert_email_to: str = ""
+
     support_help_semantic_enabled: bool = False
     support_help_semantic_min_score: float = Field(default=0.55, ge=0.0, le=1.0)
     support_help_semantic_timeout_seconds: float = Field(default=1.5, ge=0.05, le=5.0)

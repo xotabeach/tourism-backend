@@ -334,3 +334,74 @@ async def test_patch_preferences(live_client: AsyncClient) -> None:
         json={"preferred_categories": []},
     )
     assert unauth.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_support_alert_retries_without_sending_ticket_content(monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from tourism_backend.modules.support.application import alerts
+    from tourism_backend.modules.support.infrastructure.models import SupportAlert
+
+    if not await _deps_available():
+        pytest.fail("PostgreSQL and Redis are required for the support alert test")
+    settings = Settings(
+        app_env="test",
+        database_url=DATABASE_URL,
+        database_url_sync=DATABASE_URL.replace("+asyncpg", "+psycopg"),
+        redis_url=REDIS_URL,
+        auth_otp_accept_any=True,
+        support_alert_channel="telegram",
+        support_alert_admin_origin="https://ops.example.test",
+        support_alert_bot_token="123:fixture",
+        support_alert_chat_id="-100123",
+    )
+    app = create_app(settings)
+    factory = app.state.session_factory
+    delivered = []
+
+    def send(token: str, chat_id: str, text: str) -> None:
+        delivered.append((chat_id, text))
+        if len(delivered) == 1:
+            raise TimeoutError
+
+    monkeypatch.setattr(alerts, "_send_telegram", send)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tokens = await _login(client, phone=f"+7904{uuid4().int % 10_000_000:07d}")
+            response = await client.post(
+                "/api/v1/support/tickets",
+                headers={"Authorization": f"Bearer {tokens['access_token']}"},
+                json={"kind": "chat", "subject": "private subject", "body": "private body"},
+            )
+            assert response.status_code == 200
+            ticket_id = UUID(response.json()["id"])
+        async with factory() as session:
+            alert = await session.get(SupportAlert, ticket_id)
+            assert alert is not None
+            # Make the test independent of queued records from earlier runs.
+            alert.due_at = datetime.now(UTC) - timedelta(days=365)
+            await session.commit()
+        assert await alerts.deliver_one(factory, settings)
+        async with factory() as session:
+            alert = await session.get(SupportAlert, ticket_id)
+            assert alert is not None
+            assert alert.attempts == 1
+            assert alert.sent_at is None
+            assert alert.due_at > datetime.now(UTC)
+            alert.due_at = datetime.now(UTC) - timedelta(days=365)
+            await session.commit()
+        assert await alerts.deliver_one(factory, settings)
+        async with factory() as session:
+            alert = await session.get(SupportAlert, ticket_id)
+            assert alert is not None
+            assert alert.attempts == 2
+            assert alert.sent_at is not None
+        assert len(delivered) == 2
+        assert delivered[0] == delivered[1]
+        assert str(ticket_id) in delivered[0][1]
+        assert "private" not in delivered[0][1]
+    finally:
+        await app.state.redis.aclose()
+        await app.state.engine.dispose()

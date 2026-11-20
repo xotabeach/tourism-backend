@@ -19,7 +19,11 @@ from tourism_backend.modules.support.application.schemas import (
     SupportTicketListOut,
     SupportTicketOut,
 )
-from tourism_backend.modules.support.infrastructure.models import SupportMessage, SupportTicket
+from tourism_backend.modules.support.infrastructure.models import (
+    SupportAlert,
+    SupportMessage,
+    SupportTicket,
+)
 
 _ASSISTANT_WELCOME = (
     "Здравствуйте! Спасибо за обращение. Мы ответим в течение 1–2 рабочих дней. "
@@ -98,6 +102,8 @@ async def create_ticket(
     session: AsyncSession,
     user_id: UUID,
     payload: SupportTicketCreateIn,
+    *,
+    queue_alert: bool = False,
 ) -> SupportTicketOut:
     if payload.kind != "route_error" and payload.route_id is not None:
         raise AppError(
@@ -145,6 +151,8 @@ async def create_ticket(
         # Welcome is not a human reply — keep awaiting operator.
         _touch_ticket_on_message(ticket, author="assistant", at=now)
 
+    if queue_alert:
+        session.add(SupportAlert(ticket_id=ticket.id, due_at=now))
     await session.commit()
     return _ticket_out(ticket, messages)
 
