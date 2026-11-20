@@ -521,6 +521,39 @@ async def test_mobile_jwt_does_not_authenticate_admin(admin_client: AsyncClient)
 
 
 @pytest.mark.asyncio
+async def test_admin_login_creates_expiring_session_and_logout_removes_it(
+    admin_client: AsyncClient,
+) -> None:
+    from tourism_backend.modules.admin.presentation.auth import ADMIN_SESSION_MAX_AGE
+
+    login = await admin_client.post(
+        "/admin/login",
+        data={"username": _ADMIN_LOGIN, "password": _ADMIN_PASSWORD},
+        headers={"Origin": "http://test"},
+        follow_redirects=False,
+    )
+    assert login.headers["location"].endswith("/admin/")
+    assert f"Max-Age={ADMIN_SESSION_MAX_AGE}" in login.headers["set-cookie"]
+    assert (await admin_client.get("/admin/user/list")).status_code == 200
+
+    store = create_redis_client(Settings(redis_url=REDIS_URL))
+    try:
+        active_keys = {key async for key in store.scan_iter("admin:session:*")}
+        ttls = [await store.ttl(key) for key in active_keys]
+        assert any(0 < ttl <= ADMIN_SESSION_MAX_AGE for ttl in ttls)
+
+        logout = await admin_client.get("/admin/logout", follow_redirects=False)
+        assert logout.status_code == 302
+        assert "session=null" in logout.headers["set-cookie"]
+        remaining_keys = {key async for key in store.scan_iter("admin:session:*")}
+        assert len(active_keys - remaining_keys) == 1
+    finally:
+        await store.aclose()
+    denied = await admin_client.get("/admin/user/list", follow_redirects=False)
+    assert denied.headers["location"].endswith("/admin/login")
+
+
+@pytest.mark.asyncio
 async def test_admin_login_otp_list_and_operator_reply(admin_client: AsyncClient) -> None:
     headers = {"Origin": "http://test"}
     login = await admin_client.post(
