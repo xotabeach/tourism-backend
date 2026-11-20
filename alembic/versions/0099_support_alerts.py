@@ -18,6 +18,7 @@ def upgrade() -> None:
             sa.ForeignKey("support_tickets.id", ondelete="CASCADE"),
             primary_key=True,
         ),
+        sa.Column("channel", sa.String(16), primary_key=True),
         sa.Column("due_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("attempts", sa.Integer(), nullable=False),
         sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),

@@ -176,7 +176,7 @@ class Settings(BaseSettings):
     rag_reindex_pause_seconds: float = Field(default=0.3, ge=0, le=10)
 
     # Operator notifications for new support tickets; disabled by default.
-    support_alert_channel: Literal["off", "telegram", "email"] = "off"
+    support_alert_channel: Literal["off", "telegram", "email", "both"] = "off"
     support_alert_admin_origin: str = ""
     support_alert_bot_token: SecretStr | None = None
     support_alert_chat_id: str = ""

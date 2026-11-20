@@ -8,6 +8,7 @@ import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from http.client import HTTPSConnection
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -19,6 +20,21 @@ from tourism_backend.modules.support.infrastructure.models import SupportAlert
 
 _logger = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 8
+
+
+AlertChannel = Literal["telegram", "email"]
+
+
+def enabled_channels(settings: Settings) -> tuple[AlertChannel, ...]:
+    match settings.support_alert_channel:
+        case "both":
+            return ("telegram", "email")
+        case "telegram":
+            return ("telegram",)
+        case "email":
+            return ("email",)
+        case _:
+            return ()
 
 
 def validate_alert_settings(settings: Settings) -> None:
@@ -36,11 +52,11 @@ def validate_alert_settings(settings: Settings) -> None:
         or origin.fragment
     ):
         raise ValueError("SUPPORT_ALERT_ADMIN_ORIGIN must be an HTTPS origin")
-    if channel == "telegram":
+    if channel in {"telegram", "both"}:
         token = settings.support_alert_bot_token
         if not token or not token.get_secret_value().strip() or not settings.support_alert_chat_id:
             raise ValueError("Telegram support alerts require a bot token and chat ID")
-    elif not all(
+    if channel in {"email", "both"} and not all(
         (
             settings.support_alert_smtp_host,
             settings.support_alert_smtp_user,
@@ -78,9 +94,9 @@ def _send_email(settings: Settings, text: str) -> None:
         smtp.send_message(message)
 
 
-async def _send(settings: Settings, ticket_id: UUID) -> None:
+async def _send(settings: Settings, ticket_id: UUID, channel: str) -> None:
     text = alert_text(settings, ticket_id)
-    if settings.support_alert_channel == "email":
+    if channel == "email":
         await asyncio.to_thread(_send_email, settings, text)
         return
     token = settings.support_alert_bot_token
@@ -118,11 +134,12 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
         alert = await session.scalar(
             select(SupportAlert)
             .where(
+                SupportAlert.channel.in_(enabled_channels(settings)),
                 SupportAlert.sent_at.is_(None),
                 SupportAlert.due_at <= now,
                 SupportAlert.attempts < _MAX_ATTEMPTS,
             )
-            .order_by(SupportAlert.due_at, SupportAlert.ticket_id)
+            .order_by(SupportAlert.due_at, SupportAlert.ticket_id, SupportAlert.channel)
             .limit(1)
             .with_for_update(skip_locked=True)
         )
@@ -130,13 +147,14 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
             return False
         alert.attempts += 1
         try:
-            await _send(settings, alert.ticket_id)
+            await _send(settings, alert.ticket_id, alert.channel)
         except Exception:
             # No exception details: transport errors can carry credentials or addresses.
             alert.due_at = datetime.now(UTC) + timedelta(seconds=30 * 2 ** (alert.attempts - 1))
             _logger.warning(
-                "support_alert_delivery_failed ticket=%s attempt=%s exhausted=%s",
+                "support_alert_delivery_failed ticket=%s channel=%s attempt=%s exhausted=%s",
                 alert.ticket_id,
+                alert.channel,
                 alert.attempts,
                 alert.attempts >= _MAX_ATTEMPTS,
             )
