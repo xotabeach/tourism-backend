@@ -319,6 +319,29 @@ async def test_favorite_route_respects_catalog_publication_status(
 
 
 @pytest.mark.asyncio
+async def test_otp_can_only_be_consumed_once(live_client: AsyncClient) -> None:
+    phone = f"+7904{uuid4().int % 10_000_000:07d}"
+    await _login(live_client, phone=phone)
+    request = await live_client.post(
+        "/api/v1/auth/otp/request", json={"display_name": "Тестер", "phone": phone}
+    )
+    assert request.status_code == 204
+    payload = {
+        "phone": phone,
+        "code": "1234",
+        "privacy_accepted": True,
+        "personal_data_accepted": True,
+    }
+    responses = await asyncio.gather(
+        live_client.post("/api/v1/auth/otp/verify", json=payload),
+        live_client.post("/api/v1/auth/otp/verify", json=payload),
+    )
+    assert sorted(response.status_code for response in responses) == [200, 400]
+    error = next(response for response in responses if response.status_code == 400)
+    assert error.json()["error"]["code"] == "otp_invalid"
+
+
+@pytest.mark.asyncio
 async def test_otp_request_keeps_a_single_live_code(live_client: AsyncClient) -> None:
     phone = f"+7904{uuid4().int % 10_000_000:07d}"
     payload = {"display_name": "Никита", "phone": phone}

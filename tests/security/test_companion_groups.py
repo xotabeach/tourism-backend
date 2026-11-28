@@ -238,12 +238,21 @@ async def test_a_block_closes_invites_and_codes(live_client: AsyncClient) -> Non
     vera, vera_h = await _user(live_client, "Вера")
     await _friends(live_client, anna_h, anna, vera_h, vera)
     group = await _group(live_client, anna_h)
-    await live_client.put(f"/api/v1/users/{anna}/block", headers=vera_h)
+    policy = await live_client.patch("/api/v1/me", headers=vera_h, json={"invite_policy": "nobody"})
+    assert policy.status_code == 200
+    target = f"/api/v1/companion-groups/{group['id']}/invites"
+    closed = await live_client.post(target, headers=anna_h, json={"user_id": vera})
+    assert closed.status_code == 409
+    assert closed.json()["error"]["code"] == "invite_invites_closed"
+    policy = await live_client.patch("/api/v1/me", headers=vera_h, json={"invite_policy": "mutual"})
+    assert policy.status_code == 200
+    blocked = await live_client.put(f"/api/v1/users/{anna}/block", headers=vera_h)
+    assert blocked.status_code == 204
     invite = await live_client.post(
         f"/api/v1/companion-groups/{group['id']}/invites", headers=anna_h, json={"user_id": vera}
     )
     assert invite.status_code == 409
-    assert invite.json()["error"]["code"] == "invite_blocked"
+    assert invite.json()["error"] == closed.json()["error"]
     code = await live_client.post(
         "/api/v1/companion-groups/join", headers=vera_h, json={"code": group["join_code"]}
     )

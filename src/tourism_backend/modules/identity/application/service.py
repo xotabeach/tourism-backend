@@ -11,10 +11,11 @@ from tourism_backend.modules.identity.application import (
     default_profile_media,
 )
 from tourism_backend.modules.identity.application.crypto import (
-    digest_matches,
+    digest_otp,
     digest_token,
     new_otp_code,
     new_refresh_token,
+    otp_matches,
 )
 from tourism_backend.modules.identity.application.schemas import (
     MeOut,
@@ -177,11 +178,14 @@ async def _upsert_auth_otp_challenge(
     delivery_job = None
     if challenge is None:
         code = new_otp_code()
+        challenge_id = uuid4()
         challenge = AuthOtpChallenge(
-            id=uuid4(),
+            id=challenge_id,
             phone_e164=payload.phone,
             display_name=payload.display_name,
-            code_digest=digest_token(code),
+            code_digest=digest_otp(
+                code, key=settings.jwt_signing_key, challenge_id=challenge_id, flow="login"
+            ),
             debug_code=code if settings.otp_store_debug_code_enabled else None,
             expires_at=now + _OTP_TTL,
             attempts=0,
@@ -287,6 +291,7 @@ async def verify_otp(
             status_code=400,
         )
 
+    # Serialize attempts and consumption of the same one-time challenge.
     result = await session.execute(
         select(AuthOtpChallenge)
         .where(
@@ -296,9 +301,10 @@ async def verify_otp(
         )
         .order_by(AuthOtpChallenge.created_at.desc())
         .limit(1)
+        .with_for_update()
     )
     challenge = result.scalar_one_or_none()
-    if challenge is None:
+    if challenge is None or challenge.expires_at <= datetime.now(UTC):
         raise AppError(
             code="otp_invalid",
             message="Invalid or expired code",
@@ -313,7 +319,13 @@ async def verify_otp(
         )
 
     accept_any = settings.otp_accept_any_enabled
-    code_ok = accept_any or digest_matches(payload.code, challenge.code_digest)
+    code_ok = accept_any or otp_matches(
+        payload.code,
+        challenge.code_digest,
+        key=settings.jwt_signing_key,
+        challenge_id=challenge.id,
+        flow="login",
+    )
     challenge.attempts += 1
     if not code_ok:
         await session.commit()
@@ -633,11 +645,14 @@ async def _upsert_phone_change_challenge(
     delivery_job = None
     if challenge is None:
         code = new_otp_code()
+        challenge_id = uuid4()
         challenge = AuthPhoneChangeChallenge(
-            id=uuid4(),
+            id=challenge_id,
             user_id=user_id,
             phone_e164=payload.phone,
-            code_digest=digest_token(code),
+            code_digest=digest_otp(
+                code, key=settings.jwt_signing_key, challenge_id=challenge_id, flow="phone-change"
+            ),
             debug_code=code if settings.otp_store_debug_code_enabled else None,
             expires_at=now + _OTP_TTL,
             attempts=0,
@@ -699,6 +714,7 @@ async def verify_phone_change(
     if user is None:
         raise AppError(code="unauthorized", message="Authentication required", status_code=401)
 
+    # Serialize attempts and consumption of the same one-time challenge.
     result = await session.execute(
         select(AuthPhoneChangeChallenge)
         .where(
@@ -709,9 +725,10 @@ async def verify_phone_change(
         )
         .order_by(AuthPhoneChangeChallenge.created_at.desc())
         .limit(1)
+        .with_for_update()
     )
     challenge = result.scalar_one_or_none()
-    if challenge is None:
+    if challenge is None or challenge.expires_at <= datetime.now(UTC):
         raise AppError(
             code="otp_invalid",
             message="Invalid or expired code",
@@ -726,7 +743,13 @@ async def verify_phone_change(
         )
 
     accept_any = settings.otp_accept_any_enabled
-    code_ok = accept_any or digest_matches(payload.code, challenge.code_digest)
+    code_ok = accept_any or otp_matches(
+        payload.code,
+        challenge.code_digest,
+        key=settings.jwt_signing_key,
+        challenge_id=challenge.id,
+        flow="phone-change",
+    )
     challenge.attempts += 1
     if not code_ok:
         await session.commit()
