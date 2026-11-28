@@ -194,8 +194,9 @@ async def _upsert_auth_otp_challenge(
         )
         session.add(challenge)
         delivery_job = new_delivery_job(
+            settings,
             phone_e164=payload.phone,
-            plaintext_code=code,
+            code=code,
             otp_challenge_id=challenge.id,
         )
         session.add(delivery_job)
@@ -661,8 +662,9 @@ async def _upsert_phone_change_challenge(
         )
         session.add(challenge)
         delivery_job = new_delivery_job(
+            settings,
             phone_e164=payload.phone,
-            plaintext_code=code,
+            code=code,
             phone_change_challenge_id=challenge.id,
         )
         session.add(delivery_job)

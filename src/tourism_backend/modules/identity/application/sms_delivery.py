@@ -6,8 +6,12 @@ import asyncio
 import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
+from hmac import digest
+from secrets import token_bytes
 from uuid import UUID, uuid4
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from redis.asyncio import Redis
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -29,6 +33,8 @@ _BATCH_SIZE = 50
 _STALE_SENDING_AFTER = timedelta(minutes=2)
 _FAILURE_ALERT_WINDOW = timedelta(minutes=15)
 _RETRY_DELAYS = (0.5, 2.0, 5.0)
+_CODE_VERSION = b"\x01"
+_CODE_NONCE_BYTES = 12
 _tasks: set[asyncio.Task[None]] = set()
 _RELEASE_LOCK_SCRIPT = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -39,17 +45,17 @@ return 0
 
 
 def new_delivery_job(
+    settings: Settings,
     *,
     phone_e164: str,
-    plaintext_code: str,
+    code: str,
     otp_challenge_id: UUID | None = None,
     phone_change_challenge_id: UUID | None = None,
 ) -> SmsDeliveryJob:
     now = datetime.now(UTC)
-    return SmsDeliveryJob(
+    job = SmsDeliveryJob(
         id=uuid4(),
         phone_e164=phone_e164,
-        plaintext_code=plaintext_code,
         otp_challenge_id=otp_challenge_id,
         phone_change_challenge_id=phone_change_challenge_id,
         status="pending",
@@ -60,6 +66,56 @@ def new_delivery_job(
         created_at=now,
         updated_at=now,
     )
+    job.encrypted_code = _encrypt_code(job, code, settings)
+    return job
+
+
+def _code_aad(job: SmsDeliveryJob) -> bytes:
+    if job.otp_challenge_id is not None and job.phone_change_challenge_id is None:
+        challenge_context = b"login\x00" + job.otp_challenge_id.bytes
+    elif job.phone_change_challenge_id is not None and job.otp_challenge_id is None:
+        challenge_context = b"phone-change\x00" + job.phone_change_challenge_id.bytes
+    else:
+        raise ValueError("SMS job must refer to exactly one challenge")
+    return _CODE_VERSION + job.id.bytes + challenge_context + job.phone_e164.encode("ascii")
+
+
+def _code_cipher(settings: Settings) -> AESGCM:
+    key = digest(
+        settings.jwt_signing_key.encode(), b"crimeatrip/identity/sms-delivery/v1", "sha256"
+    )
+    return AESGCM(key)
+
+
+def _encrypt_code(job: SmsDeliveryJob, code: str, settings: Settings) -> bytes:
+    nonce = token_bytes(_CODE_NONCE_BYTES)
+    ciphertext = _code_cipher(settings).encrypt(nonce, code.encode("ascii"), _code_aad(job))
+    return _CODE_VERSION + nonce + ciphertext
+
+
+def _read_code(job: SmsDeliveryJob, settings: Settings) -> str:
+    payload = job.encrypted_code
+    if payload is None:
+        code = job.plaintext_code
+        if not code:
+            raise ValueError("SMS job has no code")
+        # Existing rows remain deliverable. If the send is retried, retain only ciphertext.
+        job.encrypted_code = _encrypt_code(job, code, settings)
+        job.plaintext_code = None
+        return code
+    if not payload.startswith(_CODE_VERSION):
+        raise ValueError("Unsupported SMS payload version")
+    nonce_end = len(_CODE_VERSION) + _CODE_NONCE_BYTES
+    return (
+        _code_cipher(settings)
+        .decrypt(payload[len(_CODE_VERSION) : nonce_end], payload[nonce_end:], _code_aad(job))
+        .decode("ascii")
+    )
+
+
+def _clear_code(job: SmsDeliveryJob) -> None:
+    job.plaintext_code = None
+    job.encrypted_code = None
 
 
 def schedule_delivery(
@@ -146,16 +202,19 @@ async def process_job(
         job = await session.get(SmsDeliveryJob, job_id)
         if job is None:
             return
-        if job.plaintext_code is None:
+        try:
+            code = _read_code(job, settings)
+        except (InvalidTag, ValueError):
             job.status = "failed"
-            job.last_error = "SMS job has no plaintext code"
+            job.last_error = "SMS job code is unavailable"
+            _clear_code(job)
             job.next_attempt_at = None
             job.updated_at = datetime.now(UTC)
             await session.commit()
             return
         runtime = await effective_sms_settings(session, settings)
         try:
-            text = runtime.template.format(code=job.plaintext_code)
+            text = runtime.template.format(code=code)
             provider = _provider(settings, runtime.provider)
             if runtime.provider == "smsaero":
                 await _record_daily_send(redis, settings.sms_daily_soft_budget)
@@ -169,7 +228,7 @@ async def process_job(
             is_ambiguous = isinstance(exc, SmsProviderError) and exc.ambiguous
             if is_ambiguous or job.attempts >= settings.sms_max_attempts:
                 job.status = "failed"
-                job.plaintext_code = None
+                _clear_code(job)
                 job.next_attempt_at = None
             else:
                 delay_index = min(job.attempts - 1, len(_RETRY_DELAYS) - 1)
@@ -193,7 +252,7 @@ async def process_job(
         job.provider_sms_id = result.provider_sms_id
         job.last_error = None
         job.next_attempt_at = None
-        job.plaintext_code = None
+        _clear_code(job)
         job.updated_at = datetime.now(UTC)
         await session.commit()
 
@@ -211,6 +270,7 @@ async def _recover_stale_claims(session: AsyncSession) -> None:
         .values(
             status="failed",
             plaintext_code=None,
+            encrypted_code=None,
             next_attempt_at=None,
             last_error="delivery worker stopped with an ambiguous outcome",
             updated_at=now,

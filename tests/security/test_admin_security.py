@@ -23,7 +23,7 @@ from tourism_backend.modules.admin.application.passwords import hash_password, v
 from tourism_backend.modules.admin.application.support_ops import operator_reply
 from tourism_backend.modules.admin.infrastructure.models import AdminAuditEvent
 from tourism_backend.modules.admin.presentation.views import register_views
-from tourism_backend.modules.identity.infrastructure.models import AuthOtpChallenge
+from tourism_backend.modules.identity.infrastructure.models import AuthOtpChallenge, SmsDeliveryJob
 from tourism_backend.modules.notifications.infrastructure.models import Notification
 from tourism_backend.modules.support.infrastructure.models import SupportTicket
 
@@ -121,6 +121,13 @@ def test_otp_admin_view_never_lists_code_digest() -> None:
     filter_names = {getattr(f, "parameter_name", None) for f in otp_view.column_filters}  # type: ignore[attr-defined]
     assert "phone_e164" in filter_names
     assert "user_id" in filter_names
+
+    sms_view = next(v for v in admin.views if getattr(v, "model", None) is SmsDeliveryJob)
+    sms_columns = list(sms_view.column_list)  # type: ignore[attr-defined]
+    sms_details_excluded = list(sms_view.column_details_exclude_list)  # type: ignore[attr-defined]
+    for column in (SmsDeliveryJob.plaintext_code, SmsDeliveryJob.encrypted_code):
+        assert column not in sms_columns
+        assert column in sms_details_excluded
 
     admin_prodish = _FakeAdmin()
     register_views(

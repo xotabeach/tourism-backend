@@ -82,22 +82,24 @@ class _Provider:
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
         self.calls = 0
+        self.last_text: str | None = None
 
-    async def send(self, **_kwargs: Any) -> SmsSendResult:
+    async def send(self, *, text: str, **_kwargs: Any) -> SmsSendResult:
         self.calls += 1
+        self.last_text = text
         if self.error is not None:
             raise self.error
         return SmsSendResult(provider_sms_id="aero-42")
 
 
-def _make_job(*, attempts: int = 1, plaintext_code: str | None = "1234") -> Any:
+def _make_job(*, attempts: int = 1) -> Any:
     job = sms_delivery.new_delivery_job(
+        Settings(),
         phone_e164="+79001234567",
-        plaintext_code="1234",
+        code="1234",
         otp_challenge_id=uuid4(),
     )
     job.attempts = attempts
-    job.plaintext_code = plaintext_code
     return job
 
 
@@ -124,23 +126,46 @@ async def _run_job(monkeypatch: pytest.MonkeyPatch, job: Any, provider: _Provide
     return session
 
 
-async def test_success_marks_sent_and_erases_plaintext(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_success_marks_sent_and_erases_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     job = _make_job()
     provider = _Provider()
+    assert job.plaintext_code is None
+    assert job.encrypted_code is not None
+
     session = await _run_job(monkeypatch, job, provider)
     assert provider.calls == 1
+    assert provider.last_text == "Код подтверждения: 1234"
     assert job.status == "sent"
     assert job.provider_sms_id == "aero-42"
     assert job.plaintext_code is None
+    assert job.encrypted_code is None
     assert session.commits == 1
 
 
 async def test_definite_failure_is_scheduled_for_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     job = _make_job(attempts=1)
+    encrypted_code = job.encrypted_code
     await _run_job(monkeypatch, job, _Provider(SmsProviderError("rejected")))
     assert job.status == "pending"
     assert job.next_attempt_at is not None
-    assert job.plaintext_code == "1234"
+    assert job.plaintext_code is None
+    assert job.encrypted_code == encrypted_code
+
+
+async def test_retry_converts_legacy_row_to_ciphertext(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = _make_job()
+    job.encrypted_code = None
+    job.plaintext_code = "5678"
+    await _run_job(monkeypatch, job, _Provider(SmsProviderError("rejected")))
+    assert job.status == "pending"
+    assert job.plaintext_code is None
+    assert job.encrypted_code is not None
+
+    provider = _Provider()
+    await _run_job(monkeypatch, job, provider)
+    assert provider.last_text == "Код подтверждения: 5678"
+    assert job.status == "sent"
+    assert job.encrypted_code is None
 
 
 async def test_ambiguous_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,6 +178,7 @@ async def test_ambiguous_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) ->
     assert job.status == "failed"
     assert job.next_attempt_at is None
     assert job.plaintext_code is None
+    assert job.encrypted_code is None
 
 
 async def test_last_definite_attempt_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,21 +186,50 @@ async def test_last_definite_attempt_is_terminal(monkeypatch: pytest.MonkeyPatch
     await _run_job(monkeypatch, job, _Provider(SmsProviderError("rejected")))
     assert job.status == "failed"
     assert job.plaintext_code is None
+    assert job.encrypted_code is None
 
 
-async def test_missing_plaintext_fails_corrupt_job(monkeypatch: pytest.MonkeyPatch) -> None:
-    job = _make_job(plaintext_code=None)
-
-    async def claimed(*_args: Any, **_kwargs: Any) -> bool:
-        return True
-
-    monkeypatch.setattr(sms_delivery, "_claim_job", claimed)
-    session = _Session(job)
-    await sms_delivery.process_job(  # type: ignore[arg-type]
-        _Factory(session), _Redis(), Settings(), job.id
-    )
+async def test_missing_payload_fails_corrupt_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = _make_job()
+    job.encrypted_code = None
+    provider = _Provider()
+    await _run_job(monkeypatch, job, provider)
     assert job.status == "failed"
-    assert "no plaintext" in job.last_error
+    assert provider.calls == 0
+    assert job.last_error == "SMS job code is unavailable"
+
+
+@pytest.mark.parametrize("changed_context", ["job", "challenge", "flow", "phone"])
+async def test_changed_context_fails_without_plaintext_fallback(
+    monkeypatch: pytest.MonkeyPatch, changed_context: str
+) -> None:
+    job = _make_job()
+    job.plaintext_code = "1234"
+    if changed_context == "job":
+        job.id = uuid4()
+    elif changed_context == "challenge":
+        job.otp_challenge_id = uuid4()
+    elif changed_context == "flow":
+        job.phone_change_challenge_id = job.otp_challenge_id
+        job.otp_challenge_id = None
+    else:
+        job.phone_e164 = "+79009999999"
+
+    provider = _Provider()
+    await _run_job(monkeypatch, job, provider)
+    assert job.status == "failed"
+    assert provider.calls == 0
+    assert job.plaintext_code is None
+    assert job.encrypted_code is None
+
+
+async def test_stale_claim_recovery_erases_both_fields() -> None:
+    session = _Session()
+    await sms_delivery._recover_stale_claims(session)  # type: ignore[arg-type]
+    params = session.executed[0].compile().params
+    assert params["plaintext_code"] is None
+    assert params["encrypted_code"] is None
+    assert session.commits == 1
 
 
 async def test_unclaimed_job_is_not_loaded(monkeypatch: pytest.MonkeyPatch) -> None:

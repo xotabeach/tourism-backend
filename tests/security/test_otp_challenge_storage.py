@@ -233,7 +233,8 @@ async def test_repeat_otp_request_reuses_the_live_code() -> None:
     jobs = [row for row in session.added if isinstance(row, SmsDeliveryJob)]
     assert len(jobs) == 1
     assert jobs[0].otp_challenge_id == active[0].id
-    assert jobs[0].plaintext_code == active[0].debug_code
+    assert jobs[0].plaintext_code is None
+    assert jobs[0].encrypted_code is not None
     assert active[0].expires_at - active[0].created_at == service._OTP_TTL
 
 

@@ -4427,7 +4427,6 @@ def register_views(admin: Any, settings: Settings) -> None:
         ]
         column_labels = {
             SmsDeliveryJob.phone_e164: "Телефон",
-            SmsDeliveryJob.plaintext_code: "Код (только до завершения)",
             SmsDeliveryJob.otp_challenge_id: "OTP",
             SmsDeliveryJob.phone_change_challenge_id: "Смена телефона",
             SmsDeliveryJob.status: "Статус",
@@ -4440,6 +4439,7 @@ def register_views(admin: Any, settings: Settings) -> None:
         }
         column_formatters = {SmsDeliveryJob.status: format_sms_delivery_status}
         column_formatters_detail = column_formatters
+        column_details_exclude_list = [SmsDeliveryJob.plaintext_code, SmsDeliveryJob.encrypted_code]
         column_searchable_list = [SmsDeliveryJob.phone_e164, SmsDeliveryJob.provider_sms_id]
         column_sortable_list = [
             SmsDeliveryJob.created_at,
