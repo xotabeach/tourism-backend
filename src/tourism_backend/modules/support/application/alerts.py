@@ -8,8 +8,7 @@ import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from http.client import HTTPSConnection
-from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
 from sqlalchemy import select
@@ -22,10 +21,11 @@ _logger = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 8
 
 
-AlertChannel = Literal["telegram", "email"]
+AlertChannel = str
 
 
 def enabled_channels(settings: Settings) -> tuple[AlertChannel, ...]:
+    vk = tuple(f"vk:{peer_id}" for peer_id in dict.fromkeys(settings.support_alert_vk_peer_ids))
     match settings.support_alert_channel:
         case "both":
             return ("telegram", "email")
@@ -33,6 +33,12 @@ def enabled_channels(settings: Settings) -> tuple[AlertChannel, ...]:
             return ("telegram",)
         case "email":
             return ("email",)
+        case "vk":
+            return vk
+        case "vk_email":
+            return (*vk, "email")
+        case "all":
+            return ("telegram", "email", *vk)
         case _:
             return ()
 
@@ -52,11 +58,19 @@ def validate_alert_settings(settings: Settings) -> None:
         or origin.fragment
     ):
         raise ValueError("SUPPORT_ALERT_ADMIN_ORIGIN must be an HTTPS origin")
-    if channel in {"telegram", "both"}:
+    channels = enabled_channels(settings)
+    if "telegram" in channels:
         token = settings.support_alert_bot_token
         if not token or not token.get_secret_value().strip() or not settings.support_alert_chat_id:
             raise ValueError("Telegram support alerts require a bot token and chat ID")
-    if channel in {"email", "both"} and not all(
+    if channel in {"vk", "vk_email", "all"}:
+        token = settings.support_alert_vk_token
+        peers = settings.support_alert_vk_peer_ids
+        if not token or not token.get_secret_value().strip() or not peers:
+            raise ValueError("VK support alerts require a community token and recipient IDs")
+        if any(isinstance(peer, bool) or not 0 < peer <= 2_147_483_647 for peer in peers):
+            raise ValueError("VK support recipient IDs must be positive 32-bit integers")
+    if "email" in channels and not all(
         (
             settings.support_alert_smtp_host,
             settings.support_alert_smtp_user,
@@ -99,6 +113,9 @@ async def _send(settings: Settings, ticket_id: UUID, channel: str) -> None:
     if channel == "email":
         await asyncio.to_thread(_send_email, settings, text)
         return
+    if channel.startswith("vk:"):
+        await asyncio.to_thread(_send_vk, settings, ticket_id, int(channel[3:]), text)
+        return
     token = settings.support_alert_bot_token
     assert token is not None
     # httpx's INFO log includes the request URL and Telegram puts the token there.
@@ -124,6 +141,42 @@ def _send_telegram(token: str, chat_id: str, text: str) -> None:
         with client.getresponse() as response:
             if response.status != 200 or json.loads(response.read(64_000)).get("ok") is not True:
                 raise RuntimeError("Support alert rejected")
+    finally:
+        client.close()
+
+
+def _send_vk(settings: Settings, ticket_id: UUID, peer_id: int, text: str) -> None:
+    token = settings.support_alert_vk_token
+    assert token is not None
+    # Keep the credential in the POST body and reuse an ID for retries of the same alert.
+    body = urlencode(
+        {
+            "access_token": token.get_secret_value(),
+            "v": "5.199",
+            "peer_id": peer_id,
+            "random_id": ticket_id.int % 2_147_483_647 or 1,
+            "message": text,
+            "dont_parse_links": 1,
+        }
+    ).encode()
+    client = HTTPSConnection("api.vk.com", timeout=5)
+    try:
+        client.request(
+            "POST",
+            "/method/messages.send",
+            body=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with client.getresponse() as response:
+            payload = json.loads(response.read(64_000))
+            message_id = payload.get("response") if isinstance(payload, dict) else None
+            if (
+                response.status != 200
+                or not isinstance(message_id, int)
+                or isinstance(message_id, bool)
+                or message_id <= 0
+            ):
+                raise RuntimeError("VK support alert rejected")
     finally:
         client.close()
 

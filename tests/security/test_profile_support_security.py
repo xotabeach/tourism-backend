@@ -416,3 +416,69 @@ async def test_support_alert_retries_without_sending_ticket_content(monkeypatch)
     finally:
         await app.state.redis.aclose()
         await app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_vk_recipients_retry_independently(monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from tourism_backend.modules.support.application import alerts
+    from tourism_backend.modules.support.infrastructure.models import SupportAlert
+
+    if not await _deps_available():
+        pytest.fail("PostgreSQL and Redis required")
+    settings = Settings(
+        app_env="test",
+        database_url=DATABASE_URL,
+        database_url_sync=DATABASE_URL.replace("+asyncpg", "+psycopg"),
+        redis_url=REDIS_URL,
+        auth_otp_accept_any=True,
+        jwt_signing_key="test-jwt-signing-key-at-least-32-chars!!",
+        support_alert_channel="vk",
+        support_alert_admin_origin="https://ops.example.test",
+        support_alert_vk_token="fixture-secret",
+        support_alert_vk_peer_ids=[123, 456],
+    )
+    app = create_app(settings)
+    attempts = {123: 0, 456: 0}
+
+    def send(_settings, _ticket_id, peer_id, text):
+        attempts[peer_id] += 1
+        assert "private subject" not in text
+        assert "private body" not in text
+        if peer_id == 456 and attempts[peer_id] == 1:
+            raise TimeoutError("synthetic transport failure")
+
+    monkeypatch.setattr(alerts, "_send_vk", send)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tokens = await _login(client, phone=f"+7904{uuid4().int % 10_000_000:07d}")
+            response = await client.post(
+                "/api/v1/support/tickets",
+                headers={"Authorization": f"Bearer {tokens['access_token']}"},
+                json={"kind": "app_error", "subject": "private subject", "body": "private body"},
+            )
+            assert response.status_code == 200, response.text
+            ticket = UUID(response.json()["id"])
+        async with app.state.session_factory() as session:
+            for peer in (123, 456):
+                row = await session.get(SupportAlert, (ticket, f"vk:{peer}"))
+                assert row is not None
+                row.due_at = datetime.now(UTC) - timedelta(days=365)
+            await session.commit()
+        assert await alerts.deliver_one(app.state.session_factory, settings)
+        assert await alerts.deliver_one(app.state.session_factory, settings)
+        async with app.state.session_factory() as session:
+            first = await session.get(SupportAlert, (ticket, "vk:123"))
+            second = await session.get(SupportAlert, (ticket, "vk:456"))
+            assert first.sent_at is not None
+            assert second.sent_at is None
+            second.due_at = datetime.now(UTC) - timedelta(days=365)
+            await session.commit()
+        assert await alerts.deliver_one(app.state.session_factory, settings)
+        assert attempts == {123: 1, 456: 2}
+        assert not await alerts.deliver_one(app.state.session_factory, settings)
+    finally:
+        await app.state.redis.aclose()
+        await app.state.engine.dispose()
