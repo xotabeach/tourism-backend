@@ -67,8 +67,9 @@ async def test_missing_message_id_is_failure() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = SmsAeroProvider(email="a@b.ru", api_key="secret", client=client)
-        with pytest.raises(SmsProviderError, match="message id"):
+        with pytest.raises(SmsProviderError, match="message id") as error:
             await provider.send(phone_e164="+79001234567", text="Код: 1234", sender="КрымТрип")
+    assert error.value.ambiguous is True
 
 
 async def test_non_numeric_message_id_cannot_echo_request_data() -> None:
@@ -80,6 +81,7 @@ async def test_non_numeric_message_id_cannot_echo_request_data() -> None:
         with pytest.raises(SmsProviderError, match="message id") as error:
             await provider.send(phone_e164="+79001234567", text="Код: 1234", sender="КрымТрип")
     assert error.value.category is SmsFailure.INVALID_RESPONSE
+    assert error.value.ambiguous is True
     assert "1234" not in str(error.value)
 
 

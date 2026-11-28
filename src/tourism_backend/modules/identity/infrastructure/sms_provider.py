@@ -122,7 +122,9 @@ def _parse_success(response: httpx.Response) -> SmsSendResult:
     provider_id = str(message_id) if isinstance(message_id, int | str) else ""
     if not 1 <= len(provider_id) <= 64 or not provider_id.isascii() or not provider_id.isdecimal():
         raise SmsProviderError(
-            "SMS Aero response has no valid message id", category=SmsFailure.INVALID_RESPONSE
+            "SMS Aero response has no valid message id",
+            category=SmsFailure.INVALID_RESPONSE,
+            ambiguous=True,
         )
     return SmsSendResult(provider_sms_id=provider_id)
 
