@@ -20,6 +20,7 @@ from tourism_backend.config import Settings
 from tourism_backend.modules.identity.infrastructure.models import SmsDeliveryJob
 from tourism_backend.modules.identity.infrastructure.sms_provider import (
     SmsAeroProvider,
+    SmsFailure,
     SmsProvider,
     SmsProviderError,
     StubSmsProvider,
@@ -140,11 +141,13 @@ def _provider(settings: Settings, provider_name: str) -> SmsProvider:
     if provider_name == "stub":
         return StubSmsProvider()
     if provider_name != "smsaero":
-        raise SmsProviderError("unsupported SMS provider")
+        raise SmsProviderError("unsupported SMS provider", category=SmsFailure.CONFIGURATION)
     key = settings.smsaero_api_key
     email = settings.smsaero_email
     if key is None or not key.get_secret_value().strip() or not email:
-        raise SmsProviderError("SMS Aero credentials are not configured")
+        raise SmsProviderError(
+            "SMS Aero credentials are not configured", category=SmsFailure.CONFIGURATION
+        )
     return SmsAeroProvider(
         email=email,
         api_key=key.get_secret_value(),
@@ -186,8 +189,10 @@ async def _record_daily_send(redis: Redis, budget: int) -> None:
 
 
 def _safe_error(exc: Exception) -> str:
-    # Provider exceptions are deliberately credential/phone/code-free.
-    return str(exc)[:500] or exc.__class__.__name__
+    if isinstance(exc, SmsProviderError) and isinstance(exc.category, SmsFailure):
+        return exc.category.value
+    # Exception messages, types and chaining may contain request or provider data.
+    return "internal_failure"
 
 
 async def process_job(
@@ -244,6 +249,7 @@ async def process_job(
                     "job_id": str(job.id),
                     "attempts": job.attempts,
                     "terminal": job.status == "failed",
+                    "reason": job.last_error,
                 },
             )
             return

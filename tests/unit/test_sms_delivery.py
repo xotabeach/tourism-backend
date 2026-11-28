@@ -12,6 +12,7 @@ import pytest
 from tourism_backend.config import Settings
 from tourism_backend.modules.identity.application import sms_delivery
 from tourism_backend.modules.identity.infrastructure.sms_provider import (
+    SmsFailure,
     SmsProviderError,
     SmsSendResult,
     StubSmsProvider,
@@ -150,6 +151,29 @@ async def test_definite_failure_is_scheduled_for_retry(monkeypatch: pytest.Monke
     assert job.next_attempt_at is not None
     assert job.plaintext_code is None
     assert job.encrypted_code == encrypted_code
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            SmsProviderError("unexpected OTP 1234", category=SmsFailure.REQUEST_REJECTED),
+            "request_rejected",
+        ),
+        (RuntimeError("unexpected OTP 1234"), "internal_failure"),
+    ],
+)
+async def test_retry_persists_and_logs_only_safe_failure_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception, reason: str
+) -> None:
+    job = _make_job()
+    await _run_job(monkeypatch, job, _Provider(error))
+    assert job.status == "pending"
+    assert job.last_error == reason
+    record = next(record for record in caplog.records if record.msg == "sms_delivery_failed")
+    assert record.__dict__["reason"] == reason
+    assert record.exc_info is None
+    assert "1234" not in record.getMessage()
 
 
 async def test_retry_converts_legacy_row_to_ciphertext(monkeypatch: pytest.MonkeyPatch) -> None:

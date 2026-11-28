@@ -10,6 +10,7 @@ import pytest
 
 from tourism_backend.modules.identity.infrastructure.sms_provider import (
     SmsAeroProvider,
+    SmsFailure,
     SmsProviderError,
     normalize_smsaero_phone,
     reset_sms_provider_state_for_tests,
@@ -47,14 +48,17 @@ async def test_send_uses_basic_auth_json_and_digit_only_phone() -> None:
     assert result.provider_sms_id == "98765"
 
 
-async def test_http_200_with_success_false_is_failure() -> None:
+@pytest.mark.parametrize("echo_field", ["message", "result"])
+async def test_provider_rejection_excludes_echoed_text(echo_field: str) -> None:
     async def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"success": False, "message": "bad sign"})
+        return httpx.Response(200, json={"success": False, echo_field: "echoed OTP 1234"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = SmsAeroProvider(email="a@b.ru", api_key="secret", client=client)
-        with pytest.raises(SmsProviderError, match="bad sign"):
+        with pytest.raises(SmsProviderError, match="rejected the request") as error:
             await provider.send(phone_e164="+79001234567", text="Код: 1234", sender="КрымТрип")
+    assert error.value.category is SmsFailure.REQUEST_REJECTED
+    assert "1234" not in str(error.value)
 
 
 async def test_missing_message_id_is_failure() -> None:
@@ -67,9 +71,21 @@ async def test_missing_message_id_is_failure() -> None:
             await provider.send(phone_e164="+79001234567", text="Код: 1234", sender="КрымТрип")
 
 
+async def test_non_numeric_message_id_cannot_echo_request_data() -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "data": {"id": "echoed OTP 1234"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = SmsAeroProvider(email="a@b.ru", api_key="secret", client=client)
+        with pytest.raises(SmsProviderError, match="message id") as error:
+            await provider.send(phone_e164="+79001234567", text="Код: 1234", sender="КрымТрип")
+    assert error.value.category is SmsFailure.INVALID_RESPONSE
+    assert "1234" not in str(error.value)
+
+
 async def test_timeout_is_marked_ambiguous_and_not_safe_to_retry() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("late response", request=request)
+        raise httpx.ReadTimeout("late response for code 1234", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = SmsAeroProvider(email="a@b.ru", api_key="secret", client=client)
@@ -77,6 +93,9 @@ async def test_timeout_is_marked_ambiguous_and_not_safe_to_retry() -> None:
             await provider.send(phone_e164="+79001234567", text="Код: 1234", sender="КрымТрип")
 
     assert error.value.ambiguous is True
+    assert error.value.category is SmsFailure.TIMEOUT
+    assert error.value.__suppress_context__ is True
+    assert "1234" not in str(error.value)
     assert "secret" not in str(error.value)
 
 
