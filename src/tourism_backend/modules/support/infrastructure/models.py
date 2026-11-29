@@ -51,12 +51,15 @@ class SupportMessage(Base, UUIDPrimaryKeyMixin):
 
 
 class SupportAlert(Base):
-    """One delivery record per ticket and channel; no user content is copied here."""
+    """One delivery record per user message and channel; no content is copied here."""
 
     __tablename__ = "support_alerts"
 
     ticket_id: Mapped[UUID] = mapped_column(
-        ForeignKey("support_tickets.id", ondelete="CASCADE"), primary_key=True
+        ForeignKey("support_tickets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    message_id: Mapped[UUID] = mapped_column(
+        ForeignKey("support_messages.id", ondelete="CASCADE"), primary_key=True
     )
     channel: Mapped[str] = mapped_column(String(16), primary_key=True)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

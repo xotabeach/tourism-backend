@@ -13,8 +13,8 @@ def test_vk_has_one_delivery_channel_per_recipient() -> None:
         support_alert_channel="vk_email",
         support_alert_vk_peer_ids=[123, 456, 123],
     )
-    assert alerts.enabled_channels(settings) == ("vk:123", "vk:456", "email")
-    assert alerts.enabled_channels(Settings(support_alert_channel="both")) == ("telegram", "email")
+    assert alerts.enabled_channels(settings) == ("vk:123", "vk:456")
+    assert alerts.enabled_channels(Settings(support_alert_channel="both")) == ("telegram",)
 
 
 @pytest.mark.parametrize("peers", [[], [0], [-1], [2_147_483_648]])

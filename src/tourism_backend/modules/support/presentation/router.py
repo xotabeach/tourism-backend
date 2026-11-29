@@ -114,5 +114,8 @@ async def add_message(
     payload: SupportMessageCreateIn,
     session: DbSession,
     user_id: CurrentUserId,
+    settings: SettingsDep,
 ) -> SupportMessageOut:
-    return await support_service.add_message(session, user_id, ticket_id, payload)
+    return await support_service.add_message(
+        session, user_id, ticket_id, payload, alert_channels=enabled_channels(settings)
+    )

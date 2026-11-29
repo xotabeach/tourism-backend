@@ -1,12 +1,15 @@
 """Deliver minimal support notifications independently of the HTTP request."""
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import smtplib
 import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from http.client import HTTPSConnection
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID
@@ -15,7 +18,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tourism_backend.config import Settings
-from tourism_backend.modules.support.infrastructure.models import SupportAlert
+from tourism_backend.modules.support.infrastructure.models import (
+    SupportAlert,
+    SupportMessage,
+    SupportTicket,
+)
 
 _logger = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 8
@@ -24,21 +31,36 @@ _MAX_ATTEMPTS = 8
 AlertChannel = str
 
 
+def email_channels(settings: Settings) -> dict[str, str]:
+    addresses = dict.fromkeys(
+        address.strip() for address in settings.support_alert_email_to.split(",") if address.strip()
+    )
+    if any(
+        not re.fullmatch(r"[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+", address) for address in addresses
+    ):
+        raise ValueError("Invalid support email recipients")
+    return {
+        "email:" + hashlib.sha256(address.encode()).hexdigest()[:10]: address
+        for address in addresses
+    }
+
+
 def enabled_channels(settings: Settings) -> tuple[AlertChannel, ...]:
     vk = tuple(f"vk:{peer_id}" for peer_id in dict.fromkeys(settings.support_alert_vk_peer_ids))
+    email = tuple(email_channels(settings))
     match settings.support_alert_channel:
         case "both":
-            return ("telegram", "email")
+            return ("telegram", *email)
         case "telegram":
             return ("telegram",)
         case "email":
-            return ("email",)
+            return email
         case "vk":
             return vk
         case "vk_email":
-            return (*vk, "email")
+            return (*vk, *email)
         case "all":
-            return ("telegram", "email", *vk)
+            return ("telegram", *email, *vk)
         case _:
             return ()
 
@@ -70,31 +92,73 @@ def validate_alert_settings(settings: Settings) -> None:
             raise ValueError("VK support alerts require a community token and recipient IDs")
         if any(isinstance(peer, bool) or not 0 < peer <= 2_147_483_647 for peer in peers):
             raise ValueError("VK support recipient IDs must be positive 32-bit integers")
-    if "email" in channels and not all(
-        (
-            settings.support_alert_smtp_host,
-            settings.support_alert_smtp_user,
-            settings.support_alert_smtp_password,
-            settings.support_alert_email_from,
-            settings.support_alert_email_to,
+    if channel in {"email", "both", "vk_email", "all"} and (
+        not email_channels(settings)
+        or not all(
+            (
+                settings.support_alert_smtp_host,
+                settings.support_alert_smtp_user,
+                settings.support_alert_smtp_password,
+                settings.support_alert_email_from,
+                settings.support_alert_email_to,
+            )
         )
     ):
         raise ValueError("Email support alerts require SMTP credentials, sender and recipient")
 
 
-def alert_text(settings: Settings, ticket_id: UUID) -> str:
+def alert_text(
+    settings: Settings, ticket_id: UUID, ticket: SupportTicket | None = None, body: str = ""
+) -> str:
     origin = settings.support_alert_admin_origin.rstrip("/")
-    return (
-        f"КрымТрип: новое обращение в поддержку\n"
-        f"Номер: {ticket_id}\n{origin}/admin/support-ticket/details/{ticket_id}"
+    lines = ["КрымТрип · новое обращение в поддержку", f"Номер: {ticket_id}"]
+    if ticket is not None:
+        kinds = {
+            "chat": "Чат поддержки",
+            "route_error": "Ошибка маршрута",
+            "app_error": "Ошибка приложения",
+        }
+
+        # Plain text in every transport. Remove control characters from user input.
+        def clean(value: str, limit: int) -> str:
+            value = "".join(
+                c
+                for c in value
+                if c in "\n\t"
+                or (
+                    c.isprintable()
+                    and c not in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+                )
+            )
+            return value[:limit] + ("… [полный текст в админке]" if len(value) > limit else "")
+
+        lines.extend(
+            [
+                f"Тип: {kinds.get(ticket.kind, 'Обращение')}",
+                f"Тема: {clean(ticket.subject, 200)}",
+                f"Создано: {ticket.created_at.astimezone(UTC):%d.%m.%Y %H:%M UTC}",
+            ]
+        )
+        if ticket.route_id:
+            lines.append(f"Маршрут: {ticket.route_id}")
+        lines.extend(["", "Сообщение пользователя:", clean(body, 1000), ""])
+    lines.extend(
+        ["Открыть диалог в админке:", f"{origin}/admin/support-ticket/details/{ticket_id}"]
     )
+    return "\n".join(lines)
 
 
-def _send_email(settings: Settings, text: str) -> None:
+def _send_email(settings: Settings, text: str, recipient: str) -> None:
     message = EmailMessage()
-    message["Subject"] = "КрымТрип: новое обращение в поддержку"
+    message["Subject"] = (
+        "КрымТрип: новое сообщение в поддержку"
+        if text.startswith("КрымТрип · новое сообщение")
+        else "КрымТрип: новое обращение в поддержку"
+    )
     message["From"] = settings.support_alert_email_from
-    message["To"] = settings.support_alert_email_to
+    message["To"] = recipient
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid()
     message.set_content(text)
     password = settings.support_alert_smtp_password
     assert password is not None
@@ -105,21 +169,19 @@ def _send_email(settings: Settings, text: str) -> None:
         context=ssl.create_default_context(),
     ) as smtp:
         smtp.login(settings.support_alert_smtp_user, password.get_secret_value())
-        smtp.send_message(message)
+        if smtp.send_message(message):
+            raise RuntimeError("Support email recipient rejected")
 
 
-async def _send(settings: Settings, ticket_id: UUID, channel: str) -> None:
-    text = alert_text(settings, ticket_id)
-    if channel == "email":
-        await asyncio.to_thread(_send_email, settings, text)
+async def _send(settings: Settings, event_id: UUID, channel: str, text: str) -> None:
+    if channel.startswith("email:"):
+        await asyncio.to_thread(_send_email, settings, text, email_channels(settings)[channel])
         return
     if channel.startswith("vk:"):
-        await asyncio.to_thread(_send_vk, settings, ticket_id, int(channel[3:]), text)
+        await asyncio.to_thread(_send_vk, settings, event_id, int(channel[3:]), text)
         return
     token = settings.support_alert_bot_token
     assert token is not None
-    # httpx's INFO log includes the request URL and Telegram puts the token there.
-    # Use the standard HTTPS client in a worker thread for this endpoint.
     await asyncio.to_thread(
         _send_telegram, token.get_secret_value(), settings.support_alert_chat_id, text
     )
@@ -200,7 +262,26 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
             return False
         alert.attempts += 1
         try:
-            await _send(settings, alert.ticket_id, alert.channel)
+            ticket = await session.get(SupportTicket, alert.ticket_id)
+            assert ticket is not None
+            message = await session.get(SupportMessage, alert.message_id)
+            assert message is not None
+            assert message.author == "user"
+            first_id = await session.scalar(
+                select(SupportMessage.id)
+                .where(SupportMessage.ticket_id == ticket.id, SupportMessage.author == "user")
+                .order_by(SupportMessage.created_at, SupportMessage.id)
+                .limit(1)
+            )
+            text = alert_text(settings, ticket.id, ticket, message.body)
+            if first_id != message.id:
+                text = text.replace("новое обращение в поддержку", "новое сообщение в поддержку", 1)
+                text = text.replace(
+                    "Сообщение пользователя:",
+                    f"Сообщение от {message.created_at.astimezone(UTC):%d.%m.%Y %H:%M UTC}:",
+                    1,
+                )
+            await _send(settings, message.id, alert.channel, text)
         except Exception:
             # No exception details: transport errors can carry credentials or addresses.
             alert.due_at = datetime.now(UTC) + timedelta(seconds=30 * 2 ** (alert.attempts - 1))

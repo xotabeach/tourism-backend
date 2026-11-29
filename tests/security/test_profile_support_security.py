@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tourism_backend.config import Settings
@@ -373,7 +373,9 @@ async def test_support_alert_retries_without_sending_ticket_content(monkeypatch)
             raise TimeoutError
 
     monkeypatch.setattr(alerts, "_send_telegram", send)
-    monkeypatch.setattr(alerts, "_send_email", lambda _settings, text: email_delivered.append(text))
+    monkeypatch.setattr(
+        alerts, "_send_email", lambda _settings, text, _recipient: email_delivered.append(text)
+    )
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             tokens = await _login(client, phone=f"+7904{uuid4().int % 10_000_000:07d}")
@@ -385,14 +387,22 @@ async def test_support_alert_retries_without_sending_ticket_content(monkeypatch)
             assert response.status_code == 200
             ticket_id = UUID(response.json()["id"])
         async with factory() as session:
-            alert = await session.get(SupportAlert, (ticket_id, "telegram"))
+            alert = await session.scalar(
+                select(SupportAlert).where(
+                    SupportAlert.ticket_id == ticket_id, SupportAlert.channel == "telegram"
+                )
+            )
             assert alert is not None
             # Make the test independent of queued records from earlier runs.
             alert.due_at = datetime.now(UTC) - timedelta(days=365)
             await session.commit()
         assert await alerts.deliver_one(factory, settings)
         async with factory() as session:
-            alert = await session.get(SupportAlert, (ticket_id, "telegram"))
+            alert = await session.scalar(
+                select(SupportAlert).where(
+                    SupportAlert.ticket_id == ticket_id, SupportAlert.channel == "telegram"
+                )
+            )
             assert alert is not None
             assert alert.attempts == 1
             assert alert.sent_at is None
@@ -401,7 +411,11 @@ async def test_support_alert_retries_without_sending_ticket_content(monkeypatch)
             await session.commit()
         assert await alerts.deliver_one(factory, settings)
         async with factory() as session:
-            alert = await session.get(SupportAlert, (ticket_id, "telegram"))
+            alert = await session.scalar(
+                select(SupportAlert).where(
+                    SupportAlert.ticket_id == ticket_id, SupportAlert.channel == "telegram"
+                )
+            )
             assert alert is not None
             assert alert.attempts == 2
             assert alert.sent_at is not None
@@ -412,7 +426,8 @@ async def test_support_alert_retries_without_sending_ticket_content(monkeypatch)
         assert len(delivered) == 2
         assert delivered[0] == delivered[1]
         assert str(ticket_id) in delivered[0][1]
-        assert "private" not in delivered[0][1]
+        assert "private subject" in delivered[0][1]
+        assert "private body" in delivered[0][1]
     finally:
         await app.state.redis.aclose()
         await app.state.engine.dispose()
@@ -445,8 +460,8 @@ async def test_vk_recipients_retry_independently(monkeypatch) -> None:
 
     def send(_settings, _ticket_id, peer_id, text):
         attempts[peer_id] += 1
-        assert "private subject" not in text
-        assert "private body" not in text
+        assert "private subject" in text
+        assert "private body" in text
         if peer_id == 456 and attempts[peer_id] == 1:
             raise TimeoutError("synthetic transport failure")
 
@@ -460,7 +475,7 @@ async def test_vk_recipients_retry_independently(monkeypatch) -> None:
                 json={"kind": "app_error", "subject": "private subject", "body": "private body"},
             )
             assert response.status_code == 200, response.text
-            ticket = UUID(response.json()["id"])
+            ticket = UUID(response.json()["messages"][0]["id"])
         async with app.state.session_factory() as session:
             for peer in (123, 456):
                 row = await session.get(SupportAlert, (ticket, f"vk:{peer}"))
@@ -479,6 +494,85 @@ async def test_vk_recipients_retry_independently(monkeypatch) -> None:
         assert await alerts.deliver_one(app.state.session_factory, settings)
         assert attempts == {123: 1, 456: 2}
         assert not await alerts.deliver_one(app.state.session_factory, settings)
+    finally:
+        await app.state.redis.aclose()
+        await app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_email_alert_followups_and_retries_are_independent(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from tourism_backend.modules.support.application import alerts
+    from tourism_backend.modules.support.infrastructure.models import SupportAlert
+
+    settings = Settings(
+        app_env="test",
+        database_url=DATABASE_URL,
+        database_url_sync=DATABASE_URL.replace("+asyncpg", "+psycopg"),
+        redis_url=REDIS_URL,
+        auth_otp_accept_any=True,
+        jwt_signing_key="test-jwt-signing-key-at-least-32-chars!!",
+        support_alert_channel="email",
+        support_alert_admin_origin="https://ops.example.test",
+        support_alert_email_to="a@example.test,b@example.test",
+        support_alert_smtp_host="smtp.example.test",
+        support_alert_smtp_user="ops",
+        support_alert_smtp_password="fixture",
+        support_alert_email_from="ops@example.test",
+    )
+    app = create_app(settings)
+    attempts = {"a@example.test": [], "b@example.test": []}
+
+    def send(_settings, body, recipient):
+        attempts[recipient].append(body)
+        if recipient == "b@example.test" and len(attempts[recipient]) == 1:
+            raise TimeoutError
+
+    monkeypatch.setattr(alerts, "_send_email", send)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tokens = await _login(client, phone=f"+7904{uuid4().int % 10_000_000:07d}")
+            headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+            response = await client.post(
+                "/api/v1/support/tickets",
+                headers=headers,
+                json={"kind": "chat", "subject": "test mail", "body": "first user message"},
+            )
+            assert response.status_code == 200
+            ticket_id = response.json()["id"]
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert len(attempts["a@example.test"]) == 1
+            assert len(attempts["b@example.test"]) == 1
+            async with app.state.session_factory() as session:
+                rows = (
+                    await session.scalars(
+                        select(SupportAlert).where(SupportAlert.ticket_id == UUID(ticket_id))
+                    )
+                ).all()
+                pending = [row for row in rows if row.sent_at is None]
+                assert len(pending) == 1
+                pending[0].due_at = datetime.now(UTC) - timedelta(seconds=1)
+                await session.commit()
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert len(attempts["a@example.test"]) == 1
+            assert len(attempts["b@example.test"]) == 2
+            response = await client.post(
+                f"/api/v1/support/tickets/{ticket_id}/messages",
+                headers=headers,
+                json={"body": "followup user message"},
+            )
+            assert response.status_code == 200
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert not await alerts.deliver_one(app.state.session_factory, settings)
+            for bodies in attempts.values():
+                assert "followup user message" in bodies[-1]
+                assert "новое сообщение в поддержку" in bodies[-1]
+                assert "first user message" not in bodies[-1]
+                assert f"/admin/support-ticket/details/{ticket_id}" in bodies[-1]
     finally:
         await app.state.redis.aclose()
         await app.state.engine.dispose()

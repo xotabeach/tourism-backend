@@ -152,8 +152,11 @@ async def create_ticket(
         # Welcome is not a human reply — keep awaiting operator.
         _touch_ticket_on_message(ticket, author="assistant", at=now)
 
+    await session.flush()
     for channel in alert_channels:
-        session.add(SupportAlert(ticket_id=ticket.id, channel=channel, due_at=now))
+        session.add(
+            SupportAlert(ticket_id=ticket.id, message_id=user_msg.id, channel=channel, due_at=now)
+        )
     await session.commit()
     return _ticket_out(ticket, messages)
 
@@ -264,6 +267,8 @@ async def add_message(
     user_id: UUID,
     ticket_id: UUID,
     payload: SupportMessageCreateIn,
+    *,
+    alert_channels: tuple[AlertChannel, ...] = (),
 ) -> SupportMessageOut:
     ticket = await session.get(SupportTicket, ticket_id)
     if ticket is None or ticket.user_id != user_id:
@@ -281,5 +286,10 @@ async def add_message(
     )
     _touch_ticket_on_message(ticket, author="user", at=now)
     session.add(message)
+    await session.flush()
+    for channel in alert_channels:
+        session.add(
+            SupportAlert(ticket_id=ticket.id, message_id=message.id, channel=channel, due_at=now)
+        )
     await session.commit()
     return _message_out(message)
