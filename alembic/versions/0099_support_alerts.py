@@ -24,11 +24,13 @@ def upgrade() -> None:
             sa.ForeignKey("support_messages.id", ondelete="CASCADE"),
             primary_key=True,
         ),
+        sa.Column("batch_id", sa.Uuid(), nullable=False),
         sa.Column("channel", sa.String(16), primary_key=True),
         sa.Column("due_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("attempts", sa.Integer(), nullable=False),
         sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),
     )
+    op.create_index("ix_support_alerts_batch_id", "support_alerts", ["batch_id"])
     op.create_index("ix_support_alerts_ticket_id", "support_alerts", ["ticket_id"])
     op.create_index("ix_support_alerts_due_at", "support_alerts", ["due_at"])
 

@@ -352,6 +352,7 @@ async def test_support_alert_retries_without_sending_ticket_content(monkeypatch)
         database_url_sync=DATABASE_URL.replace("+asyncpg", "+psycopg"),
         redis_url=REDIS_URL,
         auth_otp_accept_any=True,
+        support_alert_batch_seconds=0,
         support_alert_channel="both",
         support_alert_admin_origin="https://ops.example.test",
         support_alert_bot_token="123:fixture",
@@ -450,6 +451,7 @@ async def test_vk_recipients_retry_independently(monkeypatch) -> None:
         redis_url=REDIS_URL,
         auth_otp_accept_any=True,
         jwt_signing_key="test-jwt-signing-key-at-least-32-chars!!",
+        support_alert_batch_seconds=0,
         support_alert_channel="vk",
         support_alert_admin_origin="https://ops.example.test",
         support_alert_vk_token="fixture-secret",
@@ -514,6 +516,7 @@ async def test_email_alert_followups_and_retries_are_independent(monkeypatch):
         redis_url=REDIS_URL,
         auth_otp_accept_any=True,
         jwt_signing_key="test-jwt-signing-key-at-least-32-chars!!",
+        support_alert_batch_seconds=0,
         support_alert_channel="email",
         support_alert_admin_origin="https://ops.example.test",
         support_alert_email_to="a@example.test,b@example.test",
@@ -573,6 +576,111 @@ async def test_email_alert_followups_and_retries_are_independent(monkeypatch):
                 assert "новое сообщение в поддержку" in bodies[-1]
                 assert "first user message" not in bodies[-1]
                 assert f"/admin/support-ticket/details/{ticket_id}" in bodies[-1]
+    finally:
+        await app.state.redis.aclose()
+        await app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_support_alert_batches_burst_without_extending_window(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from tourism_backend.modules.support.application import alerts, service
+    from tourism_backend.modules.support.infrastructure.models import SupportAlert
+
+    class Clock(datetime):
+        current = datetime.now(UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(service, "datetime", Clock)
+    monkeypatch.setattr(alerts, "datetime", Clock)
+    start = Clock.current
+    settings = Settings(
+        app_env="test",
+        database_url=DATABASE_URL,
+        database_url_sync=DATABASE_URL.replace("+asyncpg", "+psycopg"),
+        redis_url=REDIS_URL,
+        auth_otp_accept_any=True,
+        jwt_signing_key="test-jwt-signing-key-at-least-32-chars!!",
+        support_alert_channel="email",
+        support_alert_batch_seconds=45,
+        support_alert_admin_origin="https://ops.example.test",
+        support_alert_email_to="a@example.test,b@example.test",
+        support_alert_smtp_host="smtp.example.test",
+        support_alert_smtp_user="ops",
+        support_alert_smtp_password="fixture",
+        support_alert_email_from="ops@example.test",
+    )
+    app = create_app(settings)
+    sent = {"a@example.test": [], "b@example.test": []}
+
+    def send(_settings, body, recipient):
+        sent[recipient].append(body)
+        if recipient == "b@example.test" and len(sent[recipient]) == 1:
+            raise TimeoutError
+
+    monkeypatch.setattr(alerts, "_send_email", send)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tokens = await _login(client, phone=f"+7904{uuid4().int % 10_000_000:07d}")
+            headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+            response = await client.post(
+                "/api/v1/support/tickets",
+                headers=headers,
+                json={"kind": "chat", "subject": "burst test", "body": "part 0"},
+            )
+            assert response.status_code == 200
+            ticket_id = response.json()["id"]
+            for index in range(1, 5):
+                Clock.current = start + timedelta(seconds=index * 8)
+                response = await client.post(
+                    f"/api/v1/support/tickets/{ticket_id}/messages",
+                    headers=headers,
+                    json={"body": f"part {index}"},
+                )
+                assert response.status_code == 200
+            assert not await alerts.deliver_one(app.state.session_factory, settings)
+            async with app.state.session_factory() as session:
+                rows = (
+                    await session.scalars(
+                        select(SupportAlert).where(SupportAlert.ticket_id == UUID(ticket_id))
+                    )
+                ).all()
+                assert len(rows) == 10
+                assert len({row.batch_id for row in rows}) == 1
+                assert {row.due_at for row in rows} == {start + timedelta(seconds=45)}
+            Clock.current = start + timedelta(seconds=46)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert not await alerts.deliver_one(app.state.session_factory, settings)
+            assert len(sent["a@example.test"]) == 1
+            assert len(sent["b@example.test"]) == 1
+            assert "Сообщения пользователя: 5" in sent["a@example.test"][0]
+            for index in range(5):
+                assert f"part {index}" in sent["a@example.test"][0]
+            # A new message after a failed send must not change that frozen batch.
+            Clock.current = start + timedelta(seconds=47)
+            response = await client.post(
+                f"/api/v1/support/tickets/{ticket_id}/messages",
+                headers=headers,
+                json={"body": "later separate message"},
+            )
+            assert response.status_code == 200
+            Clock.current = start + timedelta(seconds=80)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert len(sent["a@example.test"]) == 1
+            assert sent["b@example.test"][0] == sent["b@example.test"][1]
+            assert "later separate message" not in sent["b@example.test"][1]
+            Clock.current = start + timedelta(seconds=93)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert await alerts.deliver_one(app.state.session_factory, settings)
+            assert not await alerts.deliver_one(app.state.session_factory, settings)
+            assert len(sent["a@example.test"]) == 2
+            assert "later separate message" in sent["a@example.test"][-1]
     finally:
         await app.state.redis.aclose()
         await app.state.engine.dispose()

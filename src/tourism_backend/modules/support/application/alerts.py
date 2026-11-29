@@ -251,6 +251,7 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
             .where(
                 SupportAlert.channel.in_(enabled_channels(settings)),
                 SupportAlert.sent_at.is_(None),
+                SupportAlert.message_id == SupportAlert.batch_id,
                 SupportAlert.due_at <= now,
                 SupportAlert.attempts < _MAX_ATTEMPTS,
             )
@@ -260,7 +261,20 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
         )
         if alert is None:
             return False
-        alert.attempts += 1
+        members = (
+            await session.scalars(
+                select(SupportAlert)
+                .where(
+                    SupportAlert.batch_id == alert.batch_id,
+                    SupportAlert.channel == alert.channel,
+                    SupportAlert.sent_at.is_(None),
+                )
+                .order_by(SupportAlert.message_id)
+                .with_for_update()
+            )
+        ).all()
+        for member in members:
+            member.attempts += 1
         try:
             ticket = await session.get(SupportTicket, alert.ticket_id)
             assert ticket is not None
@@ -273,7 +287,27 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
                 .order_by(SupportMessage.created_at, SupportMessage.id)
                 .limit(1)
             )
-            text = alert_text(settings, ticket.id, ticket, message.body)
+            messages = (
+                await session.scalars(
+                    select(SupportMessage)
+                    .where(
+                        SupportMessage.id.in_([member.message_id for member in members]),
+                        SupportMessage.ticket_id == ticket.id,
+                        SupportMessage.author == "user",
+                    )
+                    .order_by(SupportMessage.created_at, SupportMessage.id)
+                )
+            ).all()
+            body = (
+                "\n\n".join(f"[{i}] {item.body}" for i, item in enumerate(messages, 1))
+                if len(messages) > 1
+                else message.body
+            )
+            text = alert_text(settings, ticket.id, ticket, body)
+            if len(messages) > 1:
+                text = text.replace(
+                    "Сообщение пользователя:", f"Сообщения пользователя: {len(messages)}", 1
+                )
             if first_id != message.id:
                 text = text.replace("новое обращение в поддержку", "новое сообщение в поддержку", 1)
                 text = text.replace(
@@ -284,7 +318,9 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
             await _send(settings, message.id, alert.channel, text)
         except Exception:
             # No exception details: transport errors can carry credentials or addresses.
-            alert.due_at = datetime.now(UTC) + timedelta(seconds=30 * 2 ** (alert.attempts - 1))
+            retry_at = datetime.now(UTC) + timedelta(seconds=30 * 2 ** (alert.attempts - 1))
+            for member in members:
+                member.due_at = retry_at
             _logger.warning(
                 "support_alert_delivery_failed ticket=%s channel=%s attempt=%s exhausted=%s",
                 alert.ticket_id,
@@ -293,7 +329,8 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], settings: Setti
                 alert.attempts >= _MAX_ATTEMPTS,
             )
         else:
-            alert.sent_at = datetime.now(UTC)
+            for member in members:
+                member.sent_at = datetime.now(UTC)
         return True
 
 

@@ -181,6 +181,7 @@ class Settings(BaseSettings):
     )
     support_alert_admin_origin: str = ""
     support_alert_bot_token: SecretStr | None = None
+    support_alert_batch_seconds: int = Field(default=45, ge=0, le=300)
     support_alert_chat_id: str = ""
     support_alert_vk_token: SecretStr | None = None
     support_alert_vk_peer_ids: list[int] = Field(default_factory=list)

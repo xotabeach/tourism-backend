@@ -80,7 +80,11 @@ async def create_ticket(
     settings: SettingsDep,
 ) -> SupportTicketOut:
     return await support_service.create_ticket(
-        session, user_id, payload, alert_channels=enabled_channels(settings)
+        session,
+        user_id,
+        payload,
+        alert_channels=enabled_channels(settings),
+        batch_seconds=settings.support_alert_batch_seconds,
     )
 
 
@@ -117,5 +121,10 @@ async def add_message(
     settings: SettingsDep,
 ) -> SupportMessageOut:
     return await support_service.add_message(
-        session, user_id, ticket_id, payload, alert_channels=enabled_channels(settings)
+        session,
+        user_id,
+        ticket_id,
+        payload,
+        alert_channels=enabled_channels(settings),
+        batch_seconds=settings.support_alert_batch_seconds,
     )

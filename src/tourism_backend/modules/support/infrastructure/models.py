@@ -61,6 +61,7 @@ class SupportAlert(Base):
     message_id: Mapped[UUID] = mapped_column(
         ForeignKey("support_messages.id", ondelete="CASCADE"), primary_key=True
     )
+    batch_id: Mapped[UUID] = mapped_column(nullable=False, index=True)
     channel: Mapped[str] = mapped_column(String(16), primary_key=True)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
