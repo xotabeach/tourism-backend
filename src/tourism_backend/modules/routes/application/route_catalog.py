@@ -401,14 +401,27 @@ async def list_catalog_items_by_ids(
     if not route_ids:
         return {}
     unique_ids = list(dict.fromkeys(route_ids))
-    routes = list((await session.scalars(select(Route).where(Route.id.in_(unique_ids)))).all())
+    # Saved recommendation IDs are not an authorization decision: routes and
+    # their stops can become private after the deck was generated.
+    routes = list(
+        (
+            await session.scalars(
+                select(Route).where(
+                    Route.id.in_(unique_ids), *_PUBLIC_CATALOG, ~_has_unpublished_stop()
+                )
+            )
+        ).all()
+    )
     by_id = {route.id: route for route in routes}
     ordered = [by_id[route_id] for route_id in unique_ids if route_id in by_id]
-    counts = await _stops_count_map(session, unique_ids)
-    covers = await _cover_urls_for_routes(session, unique_ids)
+    visible_ids = [route.id for route in ordered]
+    if not visible_ids:
+        return {}
+    counts = await _stops_count_map(session, visible_ids)
+    covers = await _cover_urls_for_routes(session, visible_ids)
     authors = await _author_fields_for_routes(session, ordered)
     looks = await bean_looks(session, [route.owner_user_id for route in ordered])
-    ratings = await route_ratings(session, unique_ids)
+    ratings = await route_ratings(session, visible_ids)
     items: dict[UUID, RouteListItemOut] = {}
     for route in ordered:
         owner_id, label, avatar, is_expert, rank_title = authors[route.id]
