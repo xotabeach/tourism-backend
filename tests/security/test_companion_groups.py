@@ -238,12 +238,21 @@ async def test_a_block_closes_invites_and_codes(live_client: AsyncClient) -> Non
     vera, vera_h = await _user(live_client, "Вера")
     await _friends(live_client, anna_h, anna, vera_h, vera)
     group = await _group(live_client, anna_h)
-    await live_client.put(f"/api/v1/users/{anna}/block", headers=vera_h)
+    policy = await live_client.patch("/api/v1/me", headers=vera_h, json={"invite_policy": "nobody"})
+    assert policy.status_code == 200
+    target = f"/api/v1/companion-groups/{group['id']}/invites"
+    closed = await live_client.post(target, headers=anna_h, json={"user_id": vera})
+    assert closed.status_code == 409
+    assert closed.json()["error"]["code"] == "invite_invites_closed"
+    policy = await live_client.patch("/api/v1/me", headers=vera_h, json={"invite_policy": "mutual"})
+    assert policy.status_code == 200
+    blocked = await live_client.put(f"/api/v1/users/{anna}/block", headers=vera_h)
+    assert blocked.status_code == 204
     invite = await live_client.post(
         f"/api/v1/companion-groups/{group['id']}/invites", headers=anna_h, json={"user_id": vera}
     )
     assert invite.status_code == 409
-    assert invite.json()["error"]["code"] == "invite_blocked"
+    assert invite.json()["error"] == closed.json()["error"]
     code = await live_client.post(
         "/api/v1/companion-groups/join", headers=vera_h, json={"code": group["join_code"]}
     )
@@ -355,3 +364,79 @@ async def test_a_complaint_declines_and_lands_in_its_own_queue(live_client: Asyn
         )
     await engine.dispose()
     assert count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requester_blocks", [True, False])
+async def test_approval_rechecks_block_after_join_request(
+    live_client: AsyncClient, requester_blocks: bool
+) -> None:
+    organizer, organizer_headers = await _user(live_client, "Organizer")
+    requester, requester_headers = await _user(live_client, "Requester")
+    group = await _group(live_client, organizer_headers)
+    requested = await live_client.post(
+        "/api/v1/companion-groups/join",
+        headers=requester_headers,
+        json={"code": group["join_code"]},
+    )
+    assert requested.status_code == 200, requested.text
+    blocked_user = organizer if requester_blocks else requester
+    headers = requester_headers if requester_blocks else organizer_headers
+    blocked = await live_client.put(f"/api/v1/users/{blocked_user}/block", headers=headers)
+    assert blocked.status_code == 204, blocked.text
+
+    response = await live_client.post(
+        f"/api/v1/companion-groups/{group['id']}/requests/{requester}/approve",
+        headers=organizer_headers,
+    )
+    assert response.status_code == 404, response.text
+    current = await live_client.get(
+        f"/api/v1/companion-groups/{group['id']}", headers=organizer_headers
+    )
+    assert current.status_code == 200, current.text
+    member = next(m for m in current.json()["members"] if m["user_id"] == requester)
+    assert member["state"] == "requested"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_group_creation_cannot_join_two_groups(
+    live_client: AsyncClient, monkeypatch
+) -> None:
+    import asyncio
+
+    from tourism_backend.modules.companions.application import groups
+
+    actor, headers = await _user(live_client, "Parallel owner")
+    route_id = await _route_id(live_client)
+    first_checked = asyncio.Event()
+    release_first = asyncio.Event()
+    original = groups._live_membership
+    first_check = True
+
+    async def delayed_membership(session, user_id, *, except_group=None):
+        nonlocal first_check
+        result = await original(session, user_id, except_group=except_group)
+        if str(user_id) == actor and first_check:
+            first_check = False
+            first_checked.set()
+            await release_first.wait()
+        return result
+
+    monkeypatch.setattr(groups, "_live_membership", delayed_membership)
+    first = asyncio.create_task(
+        live_client.post("/api/v1/companion-groups", headers=headers, json={"route_id": route_id})
+    )
+    second = None
+    try:
+        await asyncio.wait_for(first_checked.wait(), timeout=5)
+        second = asyncio.create_task(
+            live_client.post(
+                "/api/v1/companion-groups", headers=headers, json={"route_id": route_id}
+            )
+        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(second), timeout=0.5)
+    finally:
+        release_first.set()
+        responses = await asyncio.gather(first, second) if second else [await first]
+    assert sorted(response.status_code for response in responses) == [201, 409]

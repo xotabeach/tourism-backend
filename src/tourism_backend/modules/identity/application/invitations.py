@@ -22,13 +22,12 @@ from tourism_backend.modules.identity.application.public_schemas import PublicUs
 from tourism_backend.modules.identity.infrastructure.models import ProfileLike, User, UserBlock
 from tourism_backend.modules.media.application import service as media_service
 
-InviteRefusal = Literal["self", "not_found", "blocked", "invites_closed", "not_mutual"]
+InviteRefusal = Literal["self", "not_found", "invites_closed", "not_mutual"]
 
 #: What the app shows for each refusal.
 INVITE_REFUSAL_MESSAGES: dict[str, str] = {
     "self": "Нельзя пригласить самого себя",
     "not_found": "Пользователь не найден",
-    "blocked": "Этого человека нельзя пригласить",
     "invites_closed": "Этот человек не принимает приглашения",
     "not_mutual": "Пригласить можно только того, на кого вы подписаны взаимно",
 }
@@ -107,9 +106,8 @@ async def invite_refusal(
     invitee = await session.get(User, invitee_id)
     if invitee is None:
         return "not_found"
-    if await blocked_between(session, inviter_id, invitee_id):
-        return "blocked"
-    if invitee.invite_policy == "nobody":
+    # A sender must not be able to distinguish a block from closed invitations.
+    if invitee.invite_policy != "mutual" or await blocked_between(session, inviter_id, invitee_id):
         return "invites_closed"
     if not await is_mutual(session, inviter_id, invitee_id):
         return "not_mutual"

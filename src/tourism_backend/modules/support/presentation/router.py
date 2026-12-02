@@ -2,9 +2,11 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, File, Query, Response, UploadFile
+from starlette.responses import FileResponse
 
 from tourism_backend.api.deps import CurrentUserId, DbSession, SettingsDep
 from tourism_backend.modules.support.application import service as support_service
+from tourism_backend.modules.support.application.alerts import enabled_channels
 from tourism_backend.modules.support.application.help_search import (
     HelpArticleOut,
     HelpSearchIn,
@@ -76,8 +78,15 @@ async def create_ticket(
     payload: SupportTicketCreateIn,
     session: DbSession,
     user_id: CurrentUserId,
+    settings: SettingsDep,
 ) -> SupportTicketOut:
-    return await support_service.create_ticket(session, user_id, payload)
+    return await support_service.create_ticket(
+        session,
+        user_id,
+        payload,
+        alert_channels=enabled_channels(settings),
+        batch_seconds=settings.support_alert_batch_seconds,
+    )
 
 
 @router.get("/tickets", response_model=SupportTicketListOut)
@@ -110,5 +119,25 @@ async def add_message(
     payload: SupportMessageCreateIn,
     session: DbSession,
     user_id: CurrentUserId,
+    settings: SettingsDep,
 ) -> SupportMessageOut:
-    return await support_service.add_message(session, user_id, ticket_id, payload)
+    return await support_service.add_message(
+        session,
+        user_id,
+        ticket_id,
+        payload,
+        alert_channels=enabled_channels(settings),
+        batch_seconds=settings.support_alert_batch_seconds,
+    )
+
+
+@router.get("/tickets/{ticket_id}/attachments/{attachment_id}/content")
+async def attachment_content(
+    ticket_id: UUID,
+    attachment_id: UUID,
+    session: DbSession,
+    user_id: CurrentUserId,
+) -> FileResponse:
+    return await support_service.attachment_content(
+        session, ticket_id, attachment_id, owner_id=user_id
+    )

@@ -1,13 +1,16 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from fastapi import UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.responses import FileResponse
 
 from tourism_backend.api.errors import AppError
 from tourism_backend.modules.media.infrastructure.models import MediaAttachment
+from tourism_backend.modules.support.application.alerts import AlertChannel
 from tourism_backend.modules.support.application.attachments import (
+    _MEDIA_ROOT,
     delete_support_attachment,
     save_support_attachment,
 )
@@ -19,7 +22,11 @@ from tourism_backend.modules.support.application.schemas import (
     SupportTicketListOut,
     SupportTicketOut,
 )
-from tourism_backend.modules.support.infrastructure.models import SupportMessage, SupportTicket
+from tourism_backend.modules.support.infrastructure.models import (
+    SupportAlert,
+    SupportMessage,
+    SupportTicket,
+)
 
 _ASSISTANT_WELCOME = (
     "Здравствуйте! Спасибо за обращение. Мы ответим в течение 1–2 рабочих дней. "
@@ -54,7 +61,7 @@ def _message_out(message: SupportMessage) -> SupportMessageOut:
 def _attachment_out(attachment: MediaAttachment) -> SupportAttachmentOut:
     return SupportAttachmentOut(
         id=str(attachment.id),
-        url=attachment.public_path,
+        url=f"/api/v1/support/tickets/{attachment.entity_id}/attachments/{attachment.id}/content",
         width=attachment.width,
         height=attachment.height,
     )
@@ -94,10 +101,52 @@ def _ticket_out(
     )
 
 
+async def _queue_alerts(
+    session: AsyncSession,
+    ticket_id: UUID,
+    message_id: UUID,
+    now: datetime,
+    channels: tuple[AlertChannel, ...],
+    batch_seconds: int,
+) -> None:
+    for channel in channels:
+        root = await session.scalar(
+            select(SupportAlert)
+            .where(
+                SupportAlert.ticket_id == ticket_id,
+                SupportAlert.channel == channel,
+                SupportAlert.message_id == SupportAlert.batch_id,
+                SupportAlert.sent_at.is_(None),
+                SupportAlert.attempts == 0,
+                SupportAlert.due_at > now,
+            )
+            .order_by(SupportAlert.due_at)
+            .limit(1)
+            .with_for_update()
+        )
+        # A worker may have completed while we waited for its root lock.
+        if root is not None and (
+            root.sent_at is not None or root.attempts or root.due_at <= datetime.now(UTC)
+        ):
+            root = None
+        session.add(
+            SupportAlert(
+                ticket_id=ticket_id,
+                message_id=message_id,
+                channel=channel,
+                batch_id=root.batch_id if root else message_id,
+                due_at=root.due_at if root else now + timedelta(seconds=batch_seconds),
+            )
+        )
+
+
 async def create_ticket(
     session: AsyncSession,
     user_id: UUID,
     payload: SupportTicketCreateIn,
+    *,
+    alert_channels: tuple[AlertChannel, ...] = (),
+    batch_seconds: int = 45,
 ) -> SupportTicketOut:
     if payload.kind != "route_error" and payload.route_id is not None:
         raise AppError(
@@ -145,6 +194,8 @@ async def create_ticket(
         # Welcome is not a human reply — keep awaiting operator.
         _touch_ticket_on_message(ticket, author="assistant", at=now)
 
+    await session.flush()
+    await _queue_alerts(session, ticket.id, user_msg.id, now, alert_channels, batch_seconds)
     await session.commit()
     return _ticket_out(ticket, messages)
 
@@ -255,8 +306,13 @@ async def add_message(
     user_id: UUID,
     ticket_id: UUID,
     payload: SupportMessageCreateIn,
+    *,
+    alert_channels: tuple[AlertChannel, ...] = (),
+    batch_seconds: int = 45,
 ) -> SupportMessageOut:
-    ticket = await session.get(SupportTicket, ticket_id)
+    ticket = await session.scalar(
+        select(SupportTicket).where(SupportTicket.id == ticket_id).with_for_update()
+    )
     if ticket is None or ticket.user_id != user_id:
         raise AppError(code="not_found", message="Ticket not found", status_code=404)
     if ticket.status == "closed":
@@ -272,5 +328,39 @@ async def add_message(
     )
     _touch_ticket_on_message(ticket, author="user", at=now)
     session.add(message)
+    await session.flush()
+    await _queue_alerts(session, ticket.id, message.id, now, alert_channels, batch_seconds)
     await session.commit()
     return _message_out(message)
+
+
+async def attachment_content(
+    session: AsyncSession,
+    ticket_id: UUID,
+    attachment_id: UUID,
+    *,
+    owner_id: UUID | None,
+) -> FileResponse:
+    """Owner endpoint supplies owner_id, permission-gated admin supplies None."""
+    ticket = await session.get(SupportTicket, ticket_id)
+    if ticket is None or (owner_id is not None and ticket.user_id != owner_id):
+        raise AppError(code="not_found", message="Attachment not found", status_code=404)
+    attachment = await session.get(MediaAttachment, attachment_id)
+    if (
+        attachment is None
+        or attachment.entity_type != "support_ticket"
+        or attachment.entity_id != ticket_id
+        or attachment.role != "gallery"
+        or attachment.status != "active"
+    ):
+        raise AppError(code="not_found", message="Attachment not found", status_code=404)
+    root = _MEDIA_ROOT.resolve()
+    allowed = root / "support" / str(ticket_id)
+    target = (root / attachment.storage_key).resolve()
+    if target.parent != allowed or not target.is_file():
+        raise AppError(code="not_found", message="Attachment not found", status_code=404)
+    return FileResponse(
+        target,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
