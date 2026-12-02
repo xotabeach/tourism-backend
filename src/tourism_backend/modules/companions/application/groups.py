@@ -26,6 +26,7 @@ from tourism_backend.modules.companions.application.schemas import (
 )
 from tourism_backend.modules.companions.infrastructure.models import (
     CompanionGroup,
+    CompanionInviteSend,
     CompanionMember,
 )
 from tourism_backend.modules.identity.application import invitations
@@ -460,6 +461,9 @@ async def invite(
     actor_id: UUID,
     invitee_id: str,
 ) -> CompanionGroupOut:
+    # All actual sends by one organizer share a rolling budget. NO KEY UPDATE
+    # serializes checks without blocking foreign-key KEY SHARE checks.
+    await session.scalar(select(User.id).where(User.id == actor_id).with_for_update(key_share=True))
     group = await _group_for(session, group_id)
     _require_organizer(group, actor_id)
     await _check_route_still_open(session, settings, group)
@@ -479,10 +483,10 @@ async def invite(
     sent_today = int(
         await session.scalar(
             select(func.count())
-            .select_from(CompanionMember)
+            .select_from(CompanionInviteSend)
             .where(
-                CompanionMember.invited_by_user_id == actor_id,
-                CompanionMember.created_at > now - timedelta(days=1),
+                CompanionInviteSend.actor_user_id == actor_id,
+                CompanionInviteSend.sent_at > now - timedelta(days=1),
             )
         )
         or 0
@@ -513,6 +517,9 @@ async def invite(
         existing.responded_at = None
         existing.ready = False
         existing.updated_at = now
+    # Commit the admission and notification together. Removing the invitation,
+    # notification or group cannot restore this budget.
+    session.add(CompanionInviteSend(actor_user_id=actor_id, sent_at=now))
     route = await session.get(Route, group.route_id)
     organizer = await session.get(User, actor_id)
     pushes = await _notify(
@@ -674,7 +681,13 @@ async def remove_member(
     may leave like anyone else (BACKEND-72)."""
     group = await _group_for(session, group_id)
     target = _parse_uuid(user_id)
-    member = await _member(session, group.id, target)
+    # A concurrent decline must win over the organizer's stale state: acquire
+    # the row lock before deciding whether there is anything left to remove.
+    member = await session.scalar(
+        select(CompanionMember)
+        .where(CompanionMember.group_id == group.id, CompanionMember.user_id == target)
+        .with_for_update()
+    )
     if member is None:
         raise _not_found()
     now = _now()
@@ -712,6 +725,8 @@ async def remove_member(
     _require_organizer(group, actor_id)
     if target == group.organizer_user_id:
         raise _conflict("companion_organizer_leaves", "Организатора нельзя убрать")
+    if member.state in {"declined", "revoked", "rejected", "removed", "left"}:
+        return await _out(session, group, actor_id)
     member.state = {"invited": "revoked", "requested": "rejected"}.get(member.state, "removed")
     member.ready = False
     member.updated_at = now
