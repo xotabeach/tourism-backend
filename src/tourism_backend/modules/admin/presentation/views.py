@@ -201,6 +201,7 @@ from tourism_backend.modules.runtime_config.application.service import (
 from tourism_backend.modules.runtime_config.infrastructure.models import CompanyDetails
 from tourism_backend.modules.subscriptions.application import service as travel_plus_service
 from tourism_backend.modules.subscriptions.infrastructure.models import TravelPlusSubscription
+from tourism_backend.modules.support.application import service as support_service
 from tourism_backend.modules.support.application.help_index_job import (
     help_index_job,
     index_coverage,
@@ -968,9 +969,27 @@ class SupportTicketAdmin(ModelView, model=SupportTicket):
         model = await super().get_object_for_details(request)
         if model is not None:
             request.state.support_chat_messages = await self._load_chat_messages(model.id)
+            async with self.session_maker(expire_on_commit=False) as session:
+                request.state.support_chat_attachments = await support_service._load_attachments(
+                    session, model.id
+                )
         else:
             request.state.support_chat_messages = []
+            request.state.support_chat_attachments = []
         return model
+
+    @expose("/attachments/{ticket_id}/{attachment_id}", methods=["GET"])
+    async def attachment_content(self, request: Request) -> Response:
+        # PermissionedAdmin authenticates the cookie and requires support.read.
+        try:
+            ticket_id = UUID(request.path_params["ticket_id"])
+            attachment_id = UUID(request.path_params["attachment_id"])
+        except ValueError:
+            return Response(status_code=404)
+        async with self.session_maker(expire_on_commit=False) as session:
+            return await support_service.attachment_content(
+                session, ticket_id, attachment_id, owner_id=None
+            )
 
     @action(
         name="reply_as_operator",

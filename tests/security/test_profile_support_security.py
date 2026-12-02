@@ -240,8 +240,35 @@ async def test_support_ticket_attachments(live_client: AsyncClient) -> None:
     )
     assert uploaded.status_code == 200, uploaded.text
     attachment = uploaded.json()
-    assert attachment["url"].startswith("/media/support/")
-    assert attachment["url"].endswith(".webp")
+    assert attachment["url"].startswith(f"/api/v1/support/tickets/{ticket_id}/attachments/")
+    assert attachment["url"].endswith("/content")
+
+    anonymous_image = await live_client.get(attachment["url"])
+    assert anonymous_image.status_code == 401
+    foreign_image = await live_client.get(attachment["url"], headers=headers_b)
+    assert foreign_image.status_code == 404
+    owner_image = await live_client.get(attachment["url"], headers=headers_a)
+    assert owner_image.status_code == 200
+    assert owner_image.headers["content-type"] == "image/webp"
+    assert owner_image.headers["cache-control"] == "private, no-store"
+    assert owner_image.content
+
+    from tourism_backend.modules.support.application.attachments import _MEDIA_ROOT
+
+    saved_file = next((_MEDIA_ROOT / "support" / ticket_id).glob("*.webp"))
+    legacy_url = "/media/" + saved_file.relative_to(_MEDIA_ROOT).as_posix()
+    legacy_image = await live_client.get(legacy_url)
+    assert legacy_image.status_code == 404
+    assert (await live_client.get(legacy_url, headers=headers_a)).status_code == 404
+    for variant in (
+        legacy_url.replace("/support/", "/%73upport/"),
+        legacy_url.replace("/media/support/", "/media//support/"),
+    ):
+        assert (await live_client.get(variant)).status_code == 404
+    admin_image = await live_client.get(
+        f"/admin/support-ticket/attachments/{ticket_id}/{attachment['id']}"
+    )
+    assert admin_image.status_code == 302
 
     fetched = await live_client.get(
         f"/api/v1/support/tickets/{ticket_id}",
@@ -681,6 +708,89 @@ async def test_support_alert_batches_burst_without_extending_window(monkeypatch)
             assert not await alerts.deliver_one(app.state.session_factory, settings)
             assert len(sent["a@example.test"]) == 2
             assert "later separate message" in sent["a@example.test"][-1]
+    finally:
+        await app.state.redis.aclose()
+        await app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_support_attachment_admin_permission_and_ticket_binding() -> None:
+    from tourism_backend.modules.admin.application.passwords import hash_password
+    from tourism_backend.modules.admin.infrastructure.models import AdminPrincipal, AdminRoleBinding
+
+    settings = Settings(
+        app_env="test",
+        database_url=DATABASE_URL,
+        database_url_sync=DATABASE_URL.replace("+asyncpg", "+psycopg"),
+        redis_url=REDIS_URL,
+        auth_otp_accept_any=True,
+        jwt_signing_key="test-jwt-signing-key-at-least-32-chars!!",
+        admin_enabled=True,
+        admin_session_secret="test-private-media-session-secret-32chars!!",
+    )
+    app = create_app(settings)
+    password = "synthetic-private-media-password"
+    logins = {}
+    try:
+        async with app.state.session_factory() as session:
+            for role in ("content_manager", "support"):
+                principal = AdminPrincipal(
+                    id=uuid4(),
+                    login=f"media-{role}-{uuid4().hex[:8]}",
+                    password_hash=hash_password(password),
+                    is_active=True,
+                )
+                session.add(principal)
+                await session.flush()
+                session.add(AdminRoleBinding(principal_id=principal.id, role=role))
+                logins[role] = principal.login
+            await session.commit()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as owner:
+            tokens = await _login(owner, phone=f"+7904{uuid4().int % 10_000_000:07d}")
+            headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+            created = await owner.post(
+                "/api/v1/support/tickets",
+                headers=headers,
+                json={
+                    "kind": "chat",
+                    "subject": "Synthetic attachment",
+                    "body": "Synthetic test only",
+                },
+            )
+            assert created.status_code == 200
+            ticket_id = created.json()["id"]
+            uploaded = await owner.post(
+                f"/api/v1/support/tickets/{ticket_id}/attachments",
+                headers=headers,
+                files={"file": ("test.png", _png_bytes(), "image/png")},
+            )
+            assert uploaded.status_code == 200
+            attachment_id = uploaded.json()["id"]
+            url = f"/admin/support-ticket/attachments/{ticket_id}/{attachment_id}"
+            for role, expected in (("content_manager", 403), ("support", 200)):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as admin:
+                    login = await admin.post(
+                        "/admin/login",
+                        headers={"Origin": "http://test"},
+                        data={"username": logins[role], "password": password},
+                        follow_redirects=False,
+                    )
+                    assert login.status_code in {302, 303}, login.text
+                    downloaded = await admin.get(url, follow_redirects=False)
+                    assert downloaded.status_code == expected
+                    if expected == 200:
+                        assert downloaded.content
+                        assert downloaded.headers["cache-control"] == "private, no-store"
+                        wrong_ticket = await admin.get(
+                            f"/admin/support-ticket/attachments/{uuid4()}/{attachment_id}"
+                        )
+                        assert wrong_ticket.status_code == 404
+                        malformed = await admin.get(
+                            f"/admin/support-ticket/attachments/not-a-uuid/{attachment_id}"
+                        )
+                        assert malformed.status_code == 404
     finally:
         await app.state.redis.aclose()
         await app.state.engine.dispose()

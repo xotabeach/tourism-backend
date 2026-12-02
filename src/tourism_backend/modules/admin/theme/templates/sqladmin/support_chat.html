@@ -38,6 +38,14 @@
       <span class="ct-chat-legend-item ct-chat-legend-operator">Оператор</span>
     </div>
 
+    {% if request.state.support_chat_attachments %}
+    <div class="ct-chat-attachments">
+      {% for attachment in request.state.support_chat_attachments %}
+      <a href="{{ url_for('admin:view-support-ticket-attachment_content', ticket_id=model.id, attachment_id=attachment.id) }}" target="_blank" rel="noopener">Фото {{ loop.index }}</a>
+      {% endfor %}
+    </div>
+    {% endif %}
+
     <div class="ct-chat-thread" id="ct-chat-thread">
       {% if not messages %}
       <div class="ct-chat-empty">

@@ -4,11 +4,13 @@ from uuid import UUID, uuid4
 from fastapi import UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.responses import FileResponse
 
 from tourism_backend.api.errors import AppError
 from tourism_backend.modules.media.infrastructure.models import MediaAttachment
 from tourism_backend.modules.support.application.alerts import AlertChannel
 from tourism_backend.modules.support.application.attachments import (
+    _MEDIA_ROOT,
     delete_support_attachment,
     save_support_attachment,
 )
@@ -59,7 +61,7 @@ def _message_out(message: SupportMessage) -> SupportMessageOut:
 def _attachment_out(attachment: MediaAttachment) -> SupportAttachmentOut:
     return SupportAttachmentOut(
         id=str(attachment.id),
-        url=attachment.public_path,
+        url=f"/api/v1/support/tickets/{attachment.entity_id}/attachments/{attachment.id}/content",
         width=attachment.width,
         height=attachment.height,
     )
@@ -330,3 +332,35 @@ async def add_message(
     await _queue_alerts(session, ticket.id, message.id, now, alert_channels, batch_seconds)
     await session.commit()
     return _message_out(message)
+
+
+async def attachment_content(
+    session: AsyncSession,
+    ticket_id: UUID,
+    attachment_id: UUID,
+    *,
+    owner_id: UUID | None,
+) -> FileResponse:
+    """Owner endpoint supplies owner_id, permission-gated admin supplies None."""
+    ticket = await session.get(SupportTicket, ticket_id)
+    if ticket is None or (owner_id is not None and ticket.user_id != owner_id):
+        raise AppError(code="not_found", message="Attachment not found", status_code=404)
+    attachment = await session.get(MediaAttachment, attachment_id)
+    if (
+        attachment is None
+        or attachment.entity_type != "support_ticket"
+        or attachment.entity_id != ticket_id
+        or attachment.role != "gallery"
+        or attachment.status != "active"
+    ):
+        raise AppError(code="not_found", message="Attachment not found", status_code=404)
+    root = _MEDIA_ROOT.resolve()
+    allowed = root / "support" / str(ticket_id)
+    target = (root / attachment.storage_key).resolve()
+    if target.parent != allowed or not target.is_file():
+        raise AppError(code="not_found", message="Attachment not found", status_code=404)
+    return FileResponse(
+        target,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )

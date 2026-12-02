@@ -6,8 +6,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
+from starlette.types import Scope
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from tourism_backend.api.errors import register_exception_handlers
@@ -28,6 +30,14 @@ _MEDIA_DIR = Path(
         str(Path(__file__).resolve().parents[2] / "data" / "media"),
     )
 )
+
+
+class PublicMediaFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        # StaticFiles normalizes duplicate slashes and dot segments before this hook.
+        if Path(path).parts[:1] == ("support",):
+            raise HTTPException(status_code=404)
+        return await super().get_response(path, scope)
 
 
 @asynccontextmanager
@@ -155,7 +165,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # the installer as mojibake instead of downloading it. The build published
     # under /media/app is served from here.
     mimetypes.add_type("application/vnd.android.package-archive", ".apk")
-    app.mount("/media", StaticFiles(directory=str(_MEDIA_DIR)), name="media")
+    app.mount("/media", PublicMediaFiles(directory=str(_MEDIA_DIR)), name="media")
     mount_admin(app, session_factory=session_factory, settings=resolved_settings)
     # Caddy terminates TLS; without this SQLAdmin emits http:// links (mixed
     # content → unstyled UI) and login POSTs break CSRF after http→https redirect.
