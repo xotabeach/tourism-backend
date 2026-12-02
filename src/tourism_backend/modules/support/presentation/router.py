@@ -5,6 +5,7 @@ from fastapi import APIRouter, File, Query, Response, UploadFile
 
 from tourism_backend.api.deps import CurrentUserId, DbSession, SettingsDep
 from tourism_backend.modules.support.application import service as support_service
+from tourism_backend.modules.support.application.alerts import enabled_channels
 from tourism_backend.modules.support.application.help_search import (
     HelpArticleOut,
     HelpSearchIn,
@@ -76,8 +77,11 @@ async def create_ticket(
     payload: SupportTicketCreateIn,
     session: DbSession,
     user_id: CurrentUserId,
+    settings: SettingsDep,
 ) -> SupportTicketOut:
-    return await support_service.create_ticket(session, user_id, payload)
+    return await support_service.create_ticket(
+        session, user_id, payload, alert_channels=enabled_channels(settings)
+    )
 
 
 @router.get("/tickets", response_model=SupportTicketListOut)

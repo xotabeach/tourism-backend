@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Protocol
 
 import httpx
@@ -23,9 +24,27 @@ class SmsSendResult:
     provider_sms_id: str
 
 
+class SmsFailure(StrEnum):
+    PROVIDER_FAILURE = "provider_failure"
+    REQUEST_REJECTED = "request_rejected"
+    INVALID_RESPONSE = "invalid_response"
+    INVALID_REQUEST = "invalid_request"
+    CONFIGURATION = "configuration"
+    CIRCUIT_OPEN = "circuit_open"
+    TIMEOUT = "timeout"
+    TRANSPORT = "transport"
+
+
 class SmsProviderError(RuntimeError):
-    def __init__(self, message: str, *, ambiguous: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: SmsFailure = SmsFailure.PROVIDER_FAILURE,
+        ambiguous: bool = False,
+    ) -> None:
         super().__init__(message)
+        self.category = category
         self.ambiguous = ambiguous
 
 
@@ -71,30 +90,43 @@ def normalize_smsaero_phone(phone_e164: str) -> int:
     if value.startswith("+"):
         value = value[1:]
     if not value.isdigit() or not 7 <= len(value) <= 15:
-        raise SmsProviderError("invalid SMS recipient number")
+        raise SmsProviderError("invalid SMS recipient number", category=SmsFailure.INVALID_REQUEST)
     return int(value)
 
 
 def _parse_success(response: httpx.Response) -> SmsSendResult:
     if len(response.content) > _MAX_RESPONSE_BYTES:
-        raise SmsProviderError("SMS Aero response is too large")
+        raise SmsProviderError(
+            "SMS Aero response is too large", category=SmsFailure.INVALID_RESPONSE
+        )
     try:
         payload = response.json()
-    except ValueError as exc:
-        raise SmsProviderError("SMS Aero returned invalid JSON") from exc
+    except ValueError:
+        raise SmsProviderError(
+            "SMS Aero returned invalid JSON", category=SmsFailure.INVALID_RESPONSE
+        ) from None
     if not isinstance(payload, dict):
-        raise SmsProviderError("SMS Aero returned an invalid response")
+        raise SmsProviderError(
+            "SMS Aero returned an invalid response", category=SmsFailure.INVALID_RESPONSE
+        )
     if (
         response.status_code < 200
         or response.status_code >= 300
         or payload.get("success") is not True
     ):
-        message = payload.get("message") or payload.get("result") or "request rejected"
-        raise SmsProviderError(f"SMS Aero rejected the request: {str(message)[:300]}")
+        raise SmsProviderError(
+            "SMS Aero rejected the request", category=SmsFailure.REQUEST_REJECTED
+        )
     data = payload.get("data")
-    if not isinstance(data, dict) or data.get("id") is None:
-        raise SmsProviderError("SMS Aero response is missing message id")
-    return SmsSendResult(provider_sms_id=str(data["id"]))
+    message_id = data.get("id") if isinstance(data, dict) else None
+    provider_id = str(message_id) if isinstance(message_id, int | str) else ""
+    if not 1 <= len(provider_id) <= 64 or not provider_id.isascii() or not provider_id.isdecimal():
+        raise SmsProviderError(
+            "SMS Aero response has no valid message id",
+            category=SmsFailure.INVALID_RESPONSE,
+            ambiguous=True,
+        )
+    return SmsSendResult(provider_sms_id=provider_id)
 
 
 class SmsAeroProvider:
@@ -114,11 +146,17 @@ class SmsAeroProvider:
 
     async def send(self, *, phone_e164: str, text: str, sender: str) -> SmsSendResult:
         if _circuit.is_open():
-            raise SmsProviderError("SMS Aero circuit is open")
+            raise SmsProviderError("SMS Aero circuit is open", category=SmsFailure.CIRCUIT_OPEN)
         if not 2 <= len(text) <= 640:
-            raise SmsProviderError("SMS text length must be between 2 and 640 characters")
+            raise SmsProviderError(
+                "SMS text length must be between 2 and 640 characters",
+                category=SmsFailure.INVALID_REQUEST,
+            )
         if not 2 <= len(sender) <= 64:
-            raise SmsProviderError("SMS sender length must be between 2 and 64 characters")
+            raise SmsProviderError(
+                "SMS sender length must be between 2 and 64 characters",
+                category=SmsFailure.INVALID_REQUEST,
+            )
         payload: dict[str, Any] = {
             "number": normalize_smsaero_phone(phone_e164),
             "text": text,
@@ -127,15 +165,20 @@ class SmsAeroProvider:
         try:
             response = await self._post(payload)
             result = _parse_success(response)
-        except httpx.TimeoutException as exc:
+        except httpx.TimeoutException:
             _circuit.failure()
             # The gateway may have accepted the billed SMS before our timeout.
-            raise SmsProviderError("SMS Aero request timed out", ambiguous=True) from exc
-        except (httpx.HTTPError, SmsProviderError) as exc:
+            raise SmsProviderError(
+                "SMS Aero request timed out", category=SmsFailure.TIMEOUT, ambiguous=True
+            ) from None
+        except SmsProviderError:
             _circuit.failure()
-            if isinstance(exc, SmsProviderError):
-                raise
-            raise SmsProviderError("SMS Aero transport failed") from exc
+            raise
+        except httpx.HTTPError:
+            _circuit.failure()
+            raise SmsProviderError(
+                "SMS Aero transport failed", category=SmsFailure.TRANSPORT
+            ) from None
         _circuit.success()
         return result
 

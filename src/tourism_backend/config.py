@@ -175,6 +175,18 @@ class Settings(BaseSettings):
     rag_reindex_minute: int = Field(default=30, ge=0, le=59)
     rag_reindex_pause_seconds: float = Field(default=0.3, ge=0, le=10)
 
+    # Operator notifications for new support tickets; disabled by default.
+    support_alert_channel: Literal["off", "telegram", "email", "both"] = "off"
+    support_alert_admin_origin: str = ""
+    support_alert_bot_token: SecretStr | None = None
+    support_alert_chat_id: str = ""
+    support_alert_smtp_host: str = ""
+    support_alert_smtp_port: int = Field(default=465, ge=1, le=65535)
+    support_alert_smtp_user: str = ""
+    support_alert_smtp_password: SecretStr | None = None
+    support_alert_email_from: str = ""
+    support_alert_email_to: str = ""
+
     # Separate help index, same MiniLM provider/weights as RAG. Opt-in only
     # after publication, indexing and a retrieval-quality check. Never use hash-v1.
     support_help_semantic_enabled: bool = False

@@ -23,7 +23,7 @@ from tourism_backend.modules.admin.application.passwords import hash_password, v
 from tourism_backend.modules.admin.application.support_ops import operator_reply
 from tourism_backend.modules.admin.infrastructure.models import AdminAuditEvent
 from tourism_backend.modules.admin.presentation.views import register_views
-from tourism_backend.modules.identity.infrastructure.models import AuthOtpChallenge
+from tourism_backend.modules.identity.infrastructure.models import AuthOtpChallenge, SmsDeliveryJob
 from tourism_backend.modules.notifications.infrastructure.models import Notification
 from tourism_backend.modules.support.infrastructure.models import SupportTicket
 
@@ -121,6 +121,13 @@ def test_otp_admin_view_never_lists_code_digest() -> None:
     filter_names = {getattr(f, "parameter_name", None) for f in otp_view.column_filters}  # type: ignore[attr-defined]
     assert "phone_e164" in filter_names
     assert "user_id" in filter_names
+
+    sms_view = next(v for v in admin.views if getattr(v, "model", None) is SmsDeliveryJob)
+    sms_columns = list(sms_view.column_list)  # type: ignore[attr-defined]
+    sms_details_excluded = list(sms_view.column_details_exclude_list)  # type: ignore[attr-defined]
+    for column in (SmsDeliveryJob.plaintext_code, SmsDeliveryJob.encrypted_code):
+        assert column not in sms_columns
+        assert column in sms_details_excluded
 
     admin_prodish = _FakeAdmin()
     register_views(
@@ -518,6 +525,39 @@ async def test_mobile_jwt_does_not_authenticate_admin(admin_client: AsyncClient)
     )
     assert response.status_code in {302, 303}
     assert "/admin/login" in response.headers.get("location", "")
+
+
+@pytest.mark.asyncio
+async def test_admin_login_creates_expiring_session_and_logout_removes_it(
+    admin_client: AsyncClient,
+) -> None:
+    from tourism_backend.modules.admin.presentation.auth import ADMIN_SESSION_MAX_AGE
+
+    login = await admin_client.post(
+        "/admin/login",
+        data={"username": _ADMIN_LOGIN, "password": _ADMIN_PASSWORD},
+        headers={"Origin": "http://test"},
+        follow_redirects=False,
+    )
+    assert login.headers["location"].endswith("/admin/")
+    assert f"Max-Age={ADMIN_SESSION_MAX_AGE}" in login.headers["set-cookie"]
+    assert (await admin_client.get("/admin/user/list")).status_code == 200
+
+    store = create_redis_client(Settings(redis_url=REDIS_URL))
+    try:
+        active_keys = {key async for key in store.scan_iter("admin:session:*")}
+        ttls = [await store.ttl(key) for key in active_keys]
+        assert any(0 < ttl <= ADMIN_SESSION_MAX_AGE for ttl in ttls)
+
+        logout = await admin_client.get("/admin/logout", follow_redirects=False)
+        assert logout.status_code == 302
+        assert "session=null" in logout.headers["set-cookie"]
+        remaining_keys = {key async for key in store.scan_iter("admin:session:*")}
+        assert len(active_keys - remaining_keys) == 1
+    finally:
+        await store.aclose()
+    denied = await admin_client.get("/admin/user/list", follow_redirects=False)
+    assert denied.headers["location"].endswith("/admin/login")
 
 
 @pytest.mark.asyncio

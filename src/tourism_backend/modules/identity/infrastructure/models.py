@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -416,6 +417,7 @@ class SmsDeliveryJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     phone_e164: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     plaintext_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    encrypted_code: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     otp_challenge_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("auth_otp_challenges.id", ondelete="CASCADE"),
         nullable=True,

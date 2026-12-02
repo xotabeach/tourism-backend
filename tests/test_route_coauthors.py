@@ -179,7 +179,23 @@ async def test_rules_for_who_can_be_a_coauthor_and_what_they_may_do(
         assert too_many.status_code == 409
         assert too_many.json()["error"]["code"] == "route_coauthors_limit"
 
-        await client.put(url, headers=owner[1], json={"user_ids": [andrey[0]]})
+        assert (
+            await client.patch(f"{API}/me", headers=andrey[1], json={"invite_policy": "nobody"})
+        ).status_code == 200
+        closed = await client.put(url, headers=owner[1], json={"user_ids": [andrey[0]]})
+        assert closed.status_code == 409
+        assert closed.json()["error"]["code"] == "invite_invites_closed"
+        assert (
+            await client.patch(f"{API}/me", headers=andrey[1], json={"invite_policy": "mutual"})
+        ).status_code == 200
+        block_url = f"{API}/users/{owner[0]}/block"
+        assert (await client.put(block_url, headers=andrey[1])).status_code == 204
+        blocked = await client.put(url, headers=owner[1], json={"user_ids": [andrey[0]]})
+        assert blocked.status_code == 409
+        assert blocked.json()["error"] == closed.json()["error"]
+        assert (await client.delete(block_url, headers=andrey[1])).status_code == 204
+        allowed = await client.put(url, headers=owner[1], json={"user_ids": [andrey[0]]})
+        assert allowed.status_code == 200
         # Only the owner chooses co-authors, deletes and withdraws.
         assert (await client.put(url, headers=andrey[1], json={"user_ids": []})).status_code == 404
         assert (

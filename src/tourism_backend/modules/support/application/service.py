@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tourism_backend.api.errors import AppError
 from tourism_backend.modules.media.infrastructure.models import MediaAttachment
+from tourism_backend.modules.support.application.alerts import AlertChannel
 from tourism_backend.modules.support.application.attachments import (
     delete_support_attachment,
     save_support_attachment,
@@ -19,7 +20,11 @@ from tourism_backend.modules.support.application.schemas import (
     SupportTicketListOut,
     SupportTicketOut,
 )
-from tourism_backend.modules.support.infrastructure.models import SupportMessage, SupportTicket
+from tourism_backend.modules.support.infrastructure.models import (
+    SupportAlert,
+    SupportMessage,
+    SupportTicket,
+)
 
 _ASSISTANT_WELCOME = (
     "Здравствуйте! Спасибо за обращение. Мы ответим в течение 1–2 рабочих дней. "
@@ -98,6 +103,8 @@ async def create_ticket(
     session: AsyncSession,
     user_id: UUID,
     payload: SupportTicketCreateIn,
+    *,
+    alert_channels: tuple[AlertChannel, ...] = (),
 ) -> SupportTicketOut:
     if payload.kind != "route_error" and payload.route_id is not None:
         raise AppError(
@@ -145,6 +152,8 @@ async def create_ticket(
         # Welcome is not a human reply — keep awaiting operator.
         _touch_ticket_on_message(ticket, author="assistant", at=now)
 
+    for channel in alert_channels:
+        session.add(SupportAlert(ticket_id=ticket.id, channel=channel, due_at=now))
     await session.commit()
     return _ticket_out(ticket, messages)
 
