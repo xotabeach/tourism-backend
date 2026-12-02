@@ -26,6 +26,7 @@ from tourism_backend.modules.companions.application.schemas import (
 )
 from tourism_backend.modules.companions.infrastructure.models import (
     CompanionGroup,
+    CompanionInviteSend,
     CompanionMember,
 )
 from tourism_backend.modules.identity.application import invitations
@@ -132,6 +133,9 @@ async def _live_membership(
 
 
 async def _ensure_free(session: AsyncSession, user_id: UUID, *, group_id: UUID | None) -> None:
+    # Serialize membership changes for this user until commit. NO KEY UPDATE
+    # permits the foreign-key checks performed when group members are inserted.
+    await session.scalar(select(User.id).where(User.id == user_id).with_for_update(key_share=True))
     if await _live_membership(session, user_id, except_group=group_id) is not None:
         raise _conflict(
             "companion_already_in_group",
@@ -460,6 +464,9 @@ async def invite(
     actor_id: UUID,
     invitee_id: str,
 ) -> CompanionGroupOut:
+    # All actual sends by one organizer share a rolling budget. NO KEY UPDATE
+    # serializes checks without blocking foreign-key KEY SHARE checks.
+    await session.scalar(select(User.id).where(User.id == actor_id).with_for_update(key_share=True))
     group = await _group_for(session, group_id)
     _require_organizer(group, actor_id)
     await _check_route_still_open(session, settings, group)
@@ -479,10 +486,10 @@ async def invite(
     sent_today = int(
         await session.scalar(
             select(func.count())
-            .select_from(CompanionMember)
+            .select_from(CompanionInviteSend)
             .where(
-                CompanionMember.invited_by_user_id == actor_id,
-                CompanionMember.created_at > now - timedelta(days=1),
+                CompanionInviteSend.actor_user_id == actor_id,
+                CompanionInviteSend.sent_at > now - timedelta(days=1),
             )
         )
         or 0
@@ -513,6 +520,9 @@ async def invite(
         existing.responded_at = None
         existing.ready = False
         existing.updated_at = now
+    # Commit the admission and notification together. Removing the invitation,
+    # notification or group cannot restore this budget.
+    session.add(CompanionInviteSend(actor_user_id=actor_id, sent_at=now))
     route = await session.get(Route, group.route_id)
     organizer = await session.get(User, actor_id)
     pushes = await _notify(
@@ -595,10 +605,10 @@ async def join_by_code(
     await _check_route_still_open(session, settings, group)
     if group.status not in LIVE_STATUSES:
         raise AppError(code="companion_code_invalid", message="Код не подошёл", status_code=404)
+    await _ensure_free(session, user_id, group_id=group.id)
     existing = await _member(session, group.id, user_id)
     if existing is not None and existing.state in ("joined", "requested"):
         return await _out(session, group, user_id)
-    await _ensure_free(session, user_id, group_id=group.id)
     await _ensure_seat(session, group)
     now = _now()
     if existing is None:
@@ -646,6 +656,10 @@ async def answer_request(
     member = await _member(session, group.id, _parse_uuid(user_id))
     if member is None or member.state != "requested":
         raise _conflict("companion_no_request", "Запроса нет")
+    if approve and await invitations.blocked_between(
+        session, member.user_id, group.organizer_user_id
+    ):
+        raise _not_found()
     now = _now()
     member.responded_at = now
     member.updated_at = now
@@ -674,7 +688,13 @@ async def remove_member(
     may leave like anyone else (BACKEND-72)."""
     group = await _group_for(session, group_id)
     target = _parse_uuid(user_id)
-    member = await _member(session, group.id, target)
+    # A concurrent decline must win over the organizer's stale state: acquire
+    # the row lock before deciding whether there is anything left to remove.
+    member = await session.scalar(
+        select(CompanionMember)
+        .where(CompanionMember.group_id == group.id, CompanionMember.user_id == target)
+        .with_for_update()
+    )
     if member is None:
         raise _not_found()
     now = _now()
@@ -712,6 +732,8 @@ async def remove_member(
     _require_organizer(group, actor_id)
     if target == group.organizer_user_id:
         raise _conflict("companion_organizer_leaves", "Организатора нельзя убрать")
+    if member.state in {"declined", "revoked", "rejected", "removed", "left"}:
+        return await _out(session, group, actor_id)
     member.state = {"invited": "revoked", "requested": "rejected"}.get(member.state, "removed")
     member.ready = False
     member.updated_at = now

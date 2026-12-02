@@ -13,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.middleware import Middleware
 
 from tourism_backend.config import AppEnvironment, Settings
-from tourism_backend.modules.admin.presentation.auth import AdminAuthBackend, require_permission
+from tourism_backend.modules.admin.presentation.auth import (
+    ADMIN_SESSION_MAX_AGE,
+    AdminAuthBackend,
+    require_permission,
+)
 from tourism_backend.modules.admin.presentation.csrf import AdminCsrfMiddleware
 from tourism_backend.modules.admin.presentation.permissions import (
     PermissionedAdmin,
@@ -41,6 +45,7 @@ def mount_admin(
         session_factory=session_factory,
         settings=settings,
         same_site="lax",
+        max_age=ADMIN_SESSION_MAX_AGE,
         # Secure cookies on staging/prod. Test contour is HTTPS but CI clients use http://.
         https_only=settings.app_env in {AppEnvironment.STAGING, AppEnvironment.PRODUCTION},
     )

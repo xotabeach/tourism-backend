@@ -115,3 +115,15 @@ class CompanionMember(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     joined_late: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     #: Keeps the member off the group card that leaves the app (D17).
     hidden_from_card: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class CompanionInviteSend(Base, UUIDPrimaryKeyMixin):
+    """Append-only send ledger, independent of mutable members and inbox rows."""
+
+    __tablename__ = "companion_invite_sends"
+    __table_args__ = (Index("ix_companion_invite_sends_actor_sent", "actor_user_id", "sent_at"),)
+
+    actor_user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

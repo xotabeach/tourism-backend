@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -17,7 +18,11 @@ from tourism_backend.modules.admin.application.permissions import (
     PERMISSION_LABELS,
     effective_permissions,
 )
-from tourism_backend.modules.admin.presentation.auth import AdminAuthBackend, require_permission
+from tourism_backend.modules.admin.presentation.auth import (
+    AdminAuthBackend,
+    _session_binding,
+    require_permission,
+)
 from tourism_backend.modules.admin.presentation.difficulty_admin import DifficultyFeedbackAdmin
 from tourism_backend.modules.admin.presentation.permissions import PermissionedAdmin
 from tourism_backend.modules.admin.presentation.transit_admin import TransitAdmin, TransitLineAdmin
@@ -114,7 +119,7 @@ async def test_revoked_permission_takes_effect_on_next_request() -> None:
             return None
 
         async def get(self, *_args: Any) -> Any:
-            return type("Principal", (), {"is_active": True})()
+            return principal
 
         async def execute(self, _stmt: Any) -> Result:
             self.calls += 1
@@ -124,20 +129,37 @@ async def test_revoked_permission_takes_effect_on_next_request() -> None:
                 return Result(grants)
             return Result([])
 
+    principal = SimpleNamespace(id=principal_id, is_active=True, password_hash="fixture")
+
+    binding = _session_binding(principal)  # type: ignore[arg-type]
+
+    class SessionStore:
+        async def get(self, _key: str) -> str:
+            return binding
+
+    app = SimpleNamespace(state=SimpleNamespace(redis=SessionStore()))
     auth = AdminAuthBackend(
         secret_key="test-session-secret",
         session_factory=Session,  # type: ignore[arg-type]
         settings=Settings(app_env="test"),
     )
-    cookie = {"admin_principal_id": str(principal_id), "admin_roles": ["support"]}
-    first = Request({"type": "http", "session": cookie})  # type: ignore[arg-type]
+    cookie = {
+        "admin_principal_id": str(principal_id),
+        "admin_roles": ["support"],
+        "admin_session_id": "test-session",
+    }
+    first = Request({"type": "http", "session": cookie, "app": app})  # type: ignore[arg-type]
     assert await auth.authenticate(first) is True
     assert require_permission(first, "support.write") is True
 
     grants.remove("support.write")
-    second = Request({"type": "http", "session": cookie})  # type: ignore[arg-type]
+    second = Request({"type": "http", "session": cookie, "app": app})  # type: ignore[arg-type]
     assert await auth.authenticate(second) is True
     assert require_permission(second, "support.write") is False
+
+    principal.password_hash = "changed"
+    assert await auth.authenticate(second) is False
+    assert not second.session
 
 
 @pytest.mark.asyncio

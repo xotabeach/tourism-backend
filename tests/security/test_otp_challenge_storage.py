@@ -8,12 +8,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from tourism_backend.config import AppEnvironment, Settings
 from tourism_backend.modules.identity.application import service
-from tourism_backend.modules.identity.application.crypto import digest_matches
+from tourism_backend.modules.identity.application.crypto import (
+    digest_otp,
+    digest_token,
+    otp_matches,
+)
 from tourism_backend.modules.identity.application.schemas import OtpRequestIn
 from tourism_backend.modules.identity.infrastructure.models import AuthOtpChallenge, SmsDeliveryJob
 
@@ -118,17 +123,51 @@ async def _request_otp(settings: Settings) -> AuthOtpChallenge:
 
 
 async def test_debug_code_is_stored_and_matches_the_digest_when_enabled() -> None:
-    challenge = await _request_otp(Settings(app_env=AppEnvironment.TEST))
+    settings = Settings(app_env=AppEnvironment.TEST)
+    challenge = await _request_otp(settings)
     assert challenge.debug_code is not None
     assert challenge.debug_code.isdigit()
-    assert digest_matches(challenge.debug_code, challenge.code_digest)
+    assert otp_matches(
+        challenge.debug_code,
+        challenge.code_digest,
+        key=settings.jwt_signing_key,
+        challenge_id=challenge.id,
+        flow="login",
+    )
 
 
 async def test_debug_code_is_absent_when_disabled_but_the_digest_remains() -> None:
     settings = Settings(app_env=AppEnvironment.TEST, auth_otp_store_debug_code=False)
     challenge = await _request_otp(settings)
     assert challenge.debug_code is None
-    assert len(challenge.code_digest) == 64
+    assert challenge.code_digest.startswith("v1:")
+    assert len(challenge.code_digest) <= 64
+
+
+def test_otp_digest_is_bound_to_the_challenge_flow_and_key() -> None:
+    challenge_id = uuid4()
+    digest = digest_otp("1234", key="test-key", challenge_id=challenge_id, flow="phone-change")
+
+    assert otp_matches(
+        "1234", digest, key="test-key", challenge_id=challenge_id, flow="phone-change"
+    )
+    assert not otp_matches(
+        "4321", digest, key="test-key", challenge_id=challenge_id, flow="phone-change"
+    )
+    assert not otp_matches(
+        "1234", digest, key="rotated-key", challenge_id=challenge_id, flow="phone-change"
+    )
+    assert not otp_matches(
+        "1234", digest, key="test-key", challenge_id=uuid4(), flow="phone-change"
+    )
+    assert not otp_matches("1234", digest, key="test-key", challenge_id=challenge_id, flow="login")
+
+
+def test_otp_matches_live_digests_created_before_upgrade() -> None:
+    digest = digest_token("1234")
+    challenge_id = uuid4()
+    assert otp_matches("1234", digest, key="test-key", challenge_id=challenge_id, flow="login")
+    assert not otp_matches("4321", digest, key="test-key", challenge_id=challenge_id, flow="login")
 
 
 @pytest.mark.parametrize("env", [AppEnvironment.STAGING, AppEnvironment.PRODUCTION])
@@ -194,7 +233,8 @@ async def test_repeat_otp_request_reuses_the_live_code() -> None:
     jobs = [row for row in session.added if isinstance(row, SmsDeliveryJob)]
     assert len(jobs) == 1
     assert jobs[0].otp_challenge_id == active[0].id
-    assert jobs[0].plaintext_code == active[0].debug_code
+    assert jobs[0].plaintext_code is None
+    assert jobs[0].encrypted_code is not None
     assert active[0].expires_at - active[0].created_at == service._OTP_TTL
 
 
