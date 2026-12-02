@@ -987,9 +987,14 @@ class SupportTicketAdmin(ModelView, model=SupportTicket):
         except ValueError:
             return Response(status_code=404)
         async with self.session_maker(expire_on_commit=False) as session:
-            return await support_service.attachment_content(
-                session, ticket_id, attachment_id, owner_id=None
-            )
+            try:
+                return await support_service.attachment_content(
+                    session, ticket_id, attachment_id, owner_id=None
+                )
+            except AppError as error:
+                # SQLAdmin is a mounted Starlette app, outside the API's
+                # AppError handler. Do not turn a missing file into a 500.
+                return Response(status_code=error.status_code)
 
     @action(
         name="reply_as_operator",
