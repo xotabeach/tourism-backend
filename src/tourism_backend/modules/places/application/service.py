@@ -3,7 +3,7 @@ from uuid import UUID
 
 from geoalchemy2 import Geometry
 from geoalchemy2.functions import ST_X, ST_Y
-from sqlalchemy import Select, cast, func, select
+from sqlalchemy import Select, cast, exists, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,7 @@ from tourism_backend.modules.places.application.schemas import (
     PlaceListItemOut,
     PlaceListOut,
 )
+from tourism_backend.modules.places.application.showcase import place_cover_url, showcase_order
 from tourism_backend.modules.places.infrastructure.models import (
     Category,
     Place,
@@ -43,28 +44,8 @@ async def _cover_urls_for_places(
 ) -> dict[UUID, str]:
     if not place_ids:
         return {}
-    from tourism_backend.modules.media.infrastructure.models import MediaAttachment
-
-    attachment_url = func.coalesce(MediaAttachment.public_path, PlaceImage.source_url)
-    stmt = (
-        select(PlaceImage.place_id, attachment_url)
-        .outerjoin(
-            MediaAttachment,
-            (MediaAttachment.id == PlaceImage.media_asset_id)
-            & (MediaAttachment.status == "active"),
-        )
-        .where(
-            PlaceImage.place_id.in_(place_ids),
-            PlaceImage.status == "active",
-            PlaceImage.is_cover.is_(True),
-            attachment_url.is_not(None),
-        )
-    )
-    return {
-        place_id: source_url
-        for place_id, source_url in (await session.execute(stmt)).all()
-        if source_url
-    }
+    rows = await session.execute(select(Place.id, place_cover_url()).where(Place.id.in_(place_ids)))
+    return {pid: url for pid, url in rows if url}
 
 
 async def _image_urls_for_place(session: AsyncSession, place_id: UUID) -> list[str]:
@@ -159,10 +140,12 @@ async def list_places(
             Locality.slug == locality_slug
         )
     if category:
-        stmt = (
-            stmt.join(PlaceCategory, PlaceCategory.place_id == Place.id)
-            .join(Category, Category.id == PlaceCategory.category_id)
-            .where((Category.slug == category) | (Category.code == category))
+        stmt = stmt.where(
+            exists().where(
+                PlaceCategory.place_id == Place.id,
+                Category.id == PlaceCategory.category_id,
+                (Category.slug == category) | (Category.code == category),
+            )
         )
     if q:
         pattern = f"%{q.strip()}%"
@@ -189,12 +172,10 @@ async def list_places(
         "name_desc": (Place.name.desc(), Place.id),
         "date_newest": (Place.created_at.desc(), Place.id),
         "date_oldest": (Place.created_at, Place.id),
-        "default": (Place.name, Place.id),
+        "default": (*showcase_order(Place, place_cover_url()), Place.name, Place.id),
     }[sort]
 
-    places = (
-        await session.scalars(stmt.order_by(*order_by).distinct().limit(limit).offset(offset))
-    ).all()
+    places = (await session.scalars(stmt.order_by(*order_by).limit(limit).offset(offset))).all()
     place_ids = [place.id for place in places]
     coords = await _coords_for_places(session, place_ids)
     categories = await _categories_for_places(session, place_ids)

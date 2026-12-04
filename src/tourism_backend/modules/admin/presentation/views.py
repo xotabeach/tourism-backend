@@ -104,6 +104,7 @@ from tourism_backend.modules.admin.presentation.place_prices_admin import PlaceP
 from tourism_backend.modules.admin.presentation.route_cost_admin import CostConfigAdmin
 from tourism_backend.modules.admin.presentation.route_revision_admin import RouteRevisionAdmin
 from tourism_backend.modules.admin.presentation.route_structure_admin import RouteStructureAdmin
+from tourism_backend.modules.admin.presentation.showcase import FORM_ARGS, guard_assessment
 from tourism_backend.modules.admin.presentation.skip_signals_admin import SkipSignalsAdmin
 from tourism_backend.modules.admin.presentation.stats_admin import StatsAdmin
 from tourism_backend.modules.admin.presentation.transit_admin import TransitAdmin, TransitLineAdmin
@@ -1698,6 +1699,10 @@ class RouteAdmin(ModelView, model=Route):
         ]
     }
     form_columns = [
+        Route.scenery_score,
+        Route.photo_quality_score,
+        Route.showcase_cover_url,
+        Route.showcase_review_note,
         Route.name,
         Route.short_description,
         Route.description,
@@ -1712,6 +1717,7 @@ class RouteAdmin(ModelView, model=Route):
         Route.moderator_note,
     ]
     form_args = {
+        **FORM_ARGS,
         "mountain_manual": {
             "label": "Горный маршрут",
             "description": (
@@ -1737,6 +1743,7 @@ class RouteAdmin(ModelView, model=Route):
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
     ) -> None:
+        guard_assessment(data, model, request)
         # Spec 17: a difficulty picked here is the editors' rating; the next
         # recalculation keeps it instead of replacing it with the estimate.
         if "difficulty" not in data:
@@ -2139,6 +2146,10 @@ class PlaceAdmin(ModelView, model=Place):
         OperationColumnFilter(Place.locality_id, title="ID города"),
     ]
     form_columns = [
+        Place.scenery_score,
+        Place.photo_quality_score,
+        Place.showcase_cover_url,
+        Place.showcase_review_note,
         Place.name,
         Place.short_description,
         Place.description,
@@ -2152,6 +2163,13 @@ class PlaceAdmin(ModelView, model=Place):
         Place.is_suitable_for_pets,
         Place.temporary_closure_status,
     ]
+    form_args = FORM_ARGS
+
+    async def on_model_change(
+        self, data: dict[str, Any], model: Any, is_created: bool, request: Request
+    ) -> None:
+        guard_assessment(data, model, request)
+
     # Places come from the import pipeline, never hand-created here; deletion
     # would orphan route stops, so archiving is the only removal path.
     can_create = False
