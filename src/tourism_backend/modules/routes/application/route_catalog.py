@@ -22,9 +22,9 @@ from tourism_backend.modules.geography.infrastructure.models import Region
 from tourism_backend.modules.identity.application.bean_looks import BeanLook, bean_looks
 from tourism_backend.modules.identity.infrastructure.models import EXPERT_RANK_ID, TravelRank, User
 from tourism_backend.modules.media.application import service as media_service
-from tourism_backend.modules.media.infrastructure.models import MediaAttachment
 from tourism_backend.modules.places.application.place_covers import generic_fallback_cover
-from tourism_backend.modules.places.infrastructure.models import Place, PlaceImage
+from tourism_backend.modules.places.application.showcase import route_cover_url, showcase_order
+from tourism_backend.modules.places.infrastructure.models import Place
 from tourism_backend.modules.routes.application import coauthors
 from tourism_backend.modules.routes.application.difficulty import (
     level_from_legacy,
@@ -100,85 +100,13 @@ async def _cover_urls_for_routes(
     stop that has an active cover photo."""
     if not route_ids:
         return {}
-    direct_stmt = select(
-        MediaAttachment.entity_id,
-        MediaAttachment.public_path,
-    ).where(
-        MediaAttachment.entity_type == "route",
-        MediaAttachment.entity_id.in_(route_ids),
-        MediaAttachment.role == "cover",
-        MediaAttachment.status == "active",
-    )
-    covers = {
-        route_id: public_path
-        for route_id, public_path in (await session.execute(direct_stmt)).all()
-        if public_path
-    }
-    # Prefer media_attachments linked via place_images; fall back to source_url.
-    attachment_url = func.coalesce(MediaAttachment.public_path, PlaceImage.source_url)
-    chosen_ids = [route_id for route_id in route_ids if route_id not in covers]
-    if chosen_ids:
-        chosen_stmt = (
-            select(Route.id, attachment_url)
-            .join(PlaceImage, PlaceImage.id == Route.cover_place_image_id)
-            .outerjoin(
-                MediaAttachment,
-                (MediaAttachment.id == PlaceImage.media_asset_id)
-                & (MediaAttachment.status == "active"),
-            )
-            .where(
-                Route.id.in_(chosen_ids),
-                PlaceImage.status == "active",
-                attachment_url.is_not(None),
-            )
-        )
-        covers.update(dict((await session.execute(chosen_stmt)).tuples().all()))
-    fallback_ids = [route_id for route_id in route_ids if route_id not in covers]
-    if not fallback_ids:
-        return covers
-    ranked = (
-        select(
-            RouteStop.route_id.label("route_id"),
-            attachment_url.label("source_url"),
-            func.row_number()
-            .over(
-                partition_by=RouteStop.route_id,
-                order_by=RouteStop.position,
-            )
-            .label("rn"),
-        )
-        .join(Place, Place.id == RouteStop.place_id)
-        .join(PlaceImage, PlaceImage.place_id == Place.id)
-        .outerjoin(
-            MediaAttachment,
-            (MediaAttachment.id == PlaceImage.media_asset_id)
-            & (MediaAttachment.status == "active"),
-        )
-        .where(
-            RouteStop.route_id.in_(fallback_ids),
-            Place.publication_status == "published",
-            PlaceImage.status == "active",
-            PlaceImage.is_cover.is_(True),
-            attachment_url.is_not(None),
-        )
-        .subquery()
-    )
-    stmt = select(ranked.c.route_id, ranked.c.source_url).where(ranked.c.rn == 1)
-    covers.update(
-        {
-            route_id: source_url
-            for route_id, source_url in (await session.execute(stmt)).all()
-            if source_url
-        }
-    )
-    still_missing = [route_id for route_id in route_ids if route_id not in covers]
-    if still_missing:
-        # Photo coverage is sparse today (import pipeline not fully run) —
-        # never leave a route card blank, reuse any existing place photo.
+    rows = await session.execute(select(Route.id, route_cover_url()).where(Route.id.in_(route_ids)))
+    covers = {rid: url for rid, url in rows if url}
+    if len(covers) < len(route_ids):
         generic = await generic_fallback_cover(session)
         if generic:
-            for route_id in still_missing:
-                covers[route_id] = generic
+            for rid in route_ids:
+                covers.setdefault(rid, generic)
     return covers
 
 
@@ -469,7 +397,7 @@ async def _list_from_stmt(
         "name_desc": (Route.name.desc(), Route.id),
         "date_newest": (Route.created_at.desc(), Route.id),
         "date_oldest": (Route.created_at, Route.id),
-        "default": (Route.name, Route.id),
+        "default": (*showcase_order(Route, route_cover_url()), Route.name, Route.id),
     }[sort]
 
     routes = list(
@@ -592,7 +520,8 @@ async def list_routes_for_owner(
         # An edit is shown on the route it belongs to, not as a route.
         Route.revision_of_route_id.is_(None),
     )
-    listed = await _list_from_stmt(session, stmt, limit=limit, offset=offset)
+    # The personal organiser keeps its existing alphabetical order.
+    listed = await _list_from_stmt(session, stmt, limit=limit, offset=offset, sort="name_asc")
     revisions = await revisions_of(session, [item.id for item in listed.items])
     if revisions:
         listed.items = [with_revision_state(item, revisions.get(item.id)) for item in listed.items]

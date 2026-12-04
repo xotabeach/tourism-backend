@@ -55,6 +55,8 @@ class Category(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 class Place(Base, UUIDPrimaryKeyMixin, TimestampMixin, EditorialSourceMixin):
     __tablename__ = "places"
     __table_args__ = (
+        CheckConstraint("scenery_score BETWEEN 0 AND 5", name="scenery_score"),
+        CheckConstraint("photo_quality_score BETWEEN 0 AND 5", name="photo_quality_score"),
         UniqueConstraint("region_id", "slug", name="uq_places_region_slug"),
         Index("ix_places_publication_region", "publication_status", "region_id"),
         Index("ix_places_name", "name"),
@@ -75,6 +77,11 @@ class Place(Base, UUIDPrimaryKeyMixin, TimestampMixin, EditorialSourceMixin):
             postgresql_where=text("source_name IS NOT NULL AND source_external_id IS NOT NULL"),
         ),
     )
+
+    scenery_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    photo_quality_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    showcase_cover_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    showcase_review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     region_id: Mapped[UUID] = mapped_column(
         ForeignKey("regions.id", ondelete="RESTRICT"),

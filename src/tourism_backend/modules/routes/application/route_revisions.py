@@ -43,6 +43,11 @@ _NOT_CONTENT = frozenset(
         "client_draft_id",
         "rejection_reason",
         "moderator_note",
+        # Editorial assessments are not author-owned version content.
+        "scenery_score",
+        "photo_quality_score",
+        "showcase_cover_url",
+        "showcase_review_note",
         "popularity",
         "popularity_people",
         "is_popular",
