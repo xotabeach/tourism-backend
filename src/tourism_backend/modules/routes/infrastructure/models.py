@@ -27,6 +27,8 @@ from tourism_backend.db.mixins import EditorialSourceMixin
 class Route(Base, UUIDPrimaryKeyMixin, TimestampMixin, EditorialSourceMixin):
     __tablename__ = "routes"
     __table_args__ = (
+        CheckConstraint("scenery_score BETWEEN 0 AND 5", name="scenery_score"),
+        CheckConstraint("photo_quality_score BETWEEN 0 AND 5", name="photo_quality_score"),
         UniqueConstraint("region_id", "slug", name="uq_routes_region_slug"),
         Index(
             "ix_routes_public_catalog",
@@ -79,6 +81,11 @@ class Route(Base, UUIDPrimaryKeyMixin, TimestampMixin, EditorialSourceMixin):
             "updated_at",
         ),
     )
+
+    scenery_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    photo_quality_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    showcase_cover_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    showcase_review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     region_id: Mapped[UUID] = mapped_column(
         ForeignKey("regions.id", ondelete="RESTRICT"),
