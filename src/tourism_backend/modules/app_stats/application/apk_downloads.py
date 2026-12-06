@@ -32,15 +32,35 @@ _NAME_VERSION_RE = re.compile(r"^crimeatrip-(\d+\.\d+\.\d+(?:\+\d+)?)\.apk$")
 _MANIFEST_VERSION_RE = re.compile(r"^[\w.+-]{1,32}$")
 _BOT_RE = re.compile(
     r"bot\b|bot/|crawl|spider|slurp|facebookexternalhit|whatsapp|skypeuripreview|"
-    r"vkshare|preview|monitor|uptime|headless|python-requests|curl/|wget/|"
-    r"go-http-client|link.?check",
+    r"vkshare|preview|monitor|uptime|headless|python-requests|python-httpx|aiohttp|"
+    r"curl/|wget/|go-http-client|okhttp/|apache-httpclient|java/|libwww-perl|scrapy|"
+    r"link.?check",
     re.IGNORECASE,
+)
+_IOS_RE = re.compile(r"iphone|ipad|ipod", re.IGNORECASE)
+_ANDROID_RE = re.compile(r"android", re.IGNORECASE)
+_DESKTOP_RE = re.compile(
+    r"windows nt|macintosh|mac os x|x11;\s*(?:linux|ubuntu|cros)", re.IGNORECASE
 )
 _background: set[asyncio.Task[None]] = set()
 
 
 def is_bot(user_agent: str) -> bool:
     return not user_agent.strip() or _BOT_RE.search(user_agent) is not None
+
+
+def detect_device_kind(user_agent: str) -> str:
+    """Coarse device bucket from User-Agent without storing the raw header."""
+    ua = user_agent.strip()
+    if not ua:
+        return "other"
+    if _ANDROID_RE.search(ua):
+        return "android"
+    if _IOS_RE.search(ua):
+        return "ios"
+    if _DESKTOP_RE.search(ua):
+        return "desktop"
+    return "other"
 
 
 class ManifestReader:
@@ -87,8 +107,8 @@ async def _count(
     apk_version: str,
 ) -> None:
     try:
-        if is_bot(user_agent):
-            return
+        bot = is_bot(user_agent)
+        device_kind = detect_device_kind(user_agent)
         if redis is not None:
             try:
                 fresh = await redis.set(
@@ -99,7 +119,8 @@ async def _count(
                 )
                 if not fresh:
                     return
-                hour_key = f"apkdl:hour:{salted_hash(salt, ip)}"
+                bucket = "bot" if bot else "human"
+                hour_key = f"apkdl:hour:{bucket}:{salted_hash(salt, ip)}"
                 hits = int(await redis.incr(hour_key))
                 if hits == 1:
                     await redis.expire(hour_key, _HOUR_SECONDS)
@@ -110,9 +131,16 @@ async def _count(
         async with session_factory() as session:
             await session.execute(
                 insert(ApkDownloadDaily)
-                .values(day=moscow_today(), source=source, apk_version=apk_version, count=1)
+                .values(
+                    day=moscow_today(),
+                    source=source,
+                    apk_version=apk_version,
+                    device_kind=device_kind,
+                    is_bot=bot,
+                    count=1,
+                )
                 .on_conflict_do_update(
-                    index_elements=["day", "source", "apk_version"],
+                    index_elements=["day", "source", "apk_version", "device_kind", "is_bot"],
                     set_={"count": ApkDownloadDaily.count + 1},
                 )
             )
