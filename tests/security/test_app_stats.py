@@ -22,6 +22,7 @@ from tourism_backend.main import _MEDIA_DIR, create_app
 from tourism_backend.modules.app_stats.application.apk_downloads import (
     ManifestReader,
     apk_version_for,
+    detect_device_kind,
     is_bot,
 )
 from tourism_backend.modules.app_stats.application.app_versions import (
@@ -63,7 +64,31 @@ def test_bot_detection() -> None:
     assert is_bot("TelegramBot (like TwitterBot)")
     assert is_bot("Mozilla/5.0 (compatible; YandexBot/3.0)")
     assert is_bot("facebookexternalhit/1.1")
+    assert is_bot("python-httpx/0.28.1")
+    assert is_bot("okhttp/4.12.0")
     assert not is_bot(BROWSER)
+
+
+def test_device_kind_detection() -> None:
+    assert detect_device_kind(BROWSER) == "android"
+    assert (
+        detect_device_kind(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15"
+        )
+        == "ios"
+    )
+    assert (
+        detect_device_kind(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 Safari/605.1.15"
+        )
+        == "desktop"
+    )
+    assert (
+        detect_device_kind("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0")
+        == "desktop"
+    )
+    assert detect_device_kind("curl/8.7.1") == "other"
+    assert detect_device_kind("") == "other"
 
 
 def test_apk_version_from_name_and_manifest(tmp_path: Path) -> None:
@@ -150,25 +175,30 @@ async def live(apk_file: Path) -> AsyncIterator[tuple[AsyncClient, AsyncEngine, 
     await app.state.engine.dispose()
 
 
-async def _downloads(engine: AsyncEngine, *, source: str | None = None) -> int:
-    sql = "SELECT COALESCE(SUM(count), 0) FROM apk_download_daily"
-    params: dict[str, str] = {}
+async def _downloads(
+    engine: AsyncEngine,
+    *,
+    source: str | None = None,
+    is_bot_row: bool = False,
+) -> int:
+    sql = "SELECT COALESCE(SUM(count), 0) FROM apk_download_daily WHERE is_bot = :b"
+    params: dict[str, object] = {"b": is_bot_row}
     if source:
-        sql += " WHERE source = :s"
+        sql += " AND source = :s"
         params["s"] = source
     async with engine.connect() as conn:
         return int((await conn.execute(text(sql), params)).scalar() or 0)
 
 
-async def _settle(engine: AsyncEngine, expected: int, **kw: str) -> int:
+async def _settle(engine: AsyncEngine, expected: int, **kw: object) -> int:
     value = 0
     for _ in range(40):
-        value = await _downloads(engine, **kw)
+        value = await _downloads(engine, **kw)  # type: ignore[arg-type]
         if value >= expected:
             break
         await asyncio.sleep(0.05)
     await asyncio.sleep(0.15)  # would-be extra counts land here
-    return await _downloads(engine, **kw)
+    return await _downloads(engine, **kw)  # type: ignore[arg-type]
 
 
 async def test_download_counted_once_within_dedupe_window(live) -> None:  # type: ignore[no-untyped-def]
@@ -189,10 +219,13 @@ async def test_range_requests_do_not_double_count(live) -> None:  # type: ignore
     assert await _settle(engine, 1) == 1
 
 
-async def test_head_bots_304_and_416_are_not_counted(live) -> None:  # type: ignore[no-untyped-def]
+async def test_head_bots_304_and_416_are_not_counted_as_human_and_bots_split_separately(
+    live,
+) -> None:  # type: ignore[no-untyped-def]
     client, engine, _ = live
     assert (await client.head(PATH, headers={"User-Agent": BROWSER + " h"})).status_code == 200
     assert (await client.get(PATH, headers={"User-Agent": "TelegramBot"})).status_code == 200
+    assert (await client.get(PATH, headers={"User-Agent": "curl/8.7.1"})).status_code == 200
     bad = await client.get(PATH, headers={"User-Agent": BROWSER + " x", "Range": "bytes=999999-"})
     assert bad.status_code == 416
     ok = await client.get(PATH, headers={"User-Agent": BROWSER + " y"})
@@ -202,6 +235,33 @@ async def test_head_bots_304_and_416_are_not_counted(live) -> None:  # type: ign
     cached = await client.get(PATH, headers={"User-Agent": BROWSER + " z", "If-None-Match": etag})
     assert cached.status_code == 304
     assert await _settle(engine, baseline) == baseline == 1
+    assert await _settle(engine, 2, is_bot_row=True) == 2
+
+
+async def test_report_splits_devices_and_excludes_bots_from_human_totals(live) -> None:  # type: ignore[no-untyped-def]
+    client, engine, _ = live
+    await client.get(PATH, headers={"User-Agent": BROWSER + " d1", "X-Download-Source": "landing"})
+    await client.get(
+        PATH,
+        headers={
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) Safari/605.1.15",
+            "X-Download-Source": "landing",
+        },
+    )
+    await client.get(
+        PATH,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0"},
+    )
+    await client.get(PATH, headers={"User-Agent": "YandexBot/3.0"})
+    await _settle(engine, 3)
+    await _settle(engine, 1, is_bot_row=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions() as session:
+        report = await build_report(session, today=moscow_today(), days=7, new_from_build=1)
+    assert report.downloads_total == 3
+    assert report.bot_downloads_total == 1
+    assert dict(report.downloads_by_device) == {"android": 1, "ios": 1, "desktop": 1}
+    assert dict(report.downloads_by_source) == {"landing": 2, "direct": 1}
 
 
 async def test_source_comes_from_caddy_header_and_defaults_to_direct(live) -> None:  # type: ignore[no-untyped-def]

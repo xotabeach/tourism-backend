@@ -26,7 +26,7 @@
   </form>
 
   <div class="ct-stat-kpis mb-3">
-    <div class="ct-stat-kpi"><span>Скачивания APK</span><strong>{{ report.downloads_total }}</strong><small>За {{ report.days }} дней</small></div>
+    <div class="ct-stat-kpi"><span>Скачивания (люди)</span><strong>{{ report.downloads_total }}</strong><small>За {{ report.days }} дн. · боты: {{ report.bot_downloads_total }}</small></div>
     {% if report.display_share %}
     {% set last_share = report.display_share %}
     <div class="ct-stat-kpi"><span>Активные пользователи</span><strong>{{ last_share.total }}</strong><small>{{ last_share.day.strftime("%d.%m.%Y") }}</small></div>
@@ -38,7 +38,7 @@
   </div>
 
   <div class="card mb-3">
-    <div class="card-header"><h3 class="card-title">Скачивания APK · всего {{ report.downloads_total }}</h3></div>
+    <div class="card-header"><h3 class="card-title">Скачивания APK · люди {{ report.downloads_total }} · боты и проверки {{ report.bot_downloads_total }}</h3></div>
     <div class="card-body">
       <div class="ct-stat-chart-scroll mb-4" role="img" aria-label="Скачивания APK по дням">
         <div class="ct-stat-chart" style="min-width: max(100%, {{ report.days * 20 }}px)">
@@ -51,15 +51,22 @@
           {% endfor %}
         </div>
       </div>
-      <div class="row">
-        <div class="col-md-6">
-          <div class="text-secondary mb-1">По источникам</div>
+      {% set device_labels = {"android": "Android", "ios": "iPhone / iPad", "desktop": "ПК (Windows / Mac / Linux)", "other": "Прочие клиенты", "unknown": "До разделения (архив)"} %}
+      <div class="row g-3">
+        <div class="col-md-4">
+          <div class="text-secondary mb-1">По устройствам (люди)</div>
+          {% for device, n in report.downloads_by_device %}
+          <div>{{ device_labels.get(device, device) }}: <strong>{{ n }}</strong></div>
+          {% else %}<div class="text-secondary">Пока нет данных</div>{% endfor %}
+        </div>
+        <div class="col-md-4">
+          <div class="text-secondary mb-1">По источникам (люди)</div>
           {% for source, n in report.downloads_by_source %}
           <div>{{ "лендинг" if source == "landing" else "прямая ссылка" }}: <strong>{{ n }}</strong></div>
           {% else %}<div class="text-secondary">Пока нет данных</div>{% endfor %}
         </div>
-        <div class="col-md-6">
-          <div class="text-secondary mb-1">По версиям APK</div>
+        <div class="col-md-4">
+          <div class="text-secondary mb-1">По версиям APK (люди)</div>
           {% for version, n in report.downloads_by_version %}
           <div>{{ "Версия неизвестна" if version == "unknown" else version }}: <strong>{{ n }}</strong></div>
           {% else %}<div class="text-secondary">Пока нет данных</div>{% endfor %}
@@ -68,12 +75,14 @@
     </div>
     <div class="table-responsive">
       <table class="table table-vcenter card-table">
-        <thead><tr><th>День</th><th>Скачиваний</th><th style="width:60%"></th></tr></thead>
+        <thead><tr><th>День</th><th>Люди</th><th>Боты / скрипты</th><th style="width:55%"></th></tr></thead>
         <tbody>
+          {% set bot_map = dict(report.bot_downloads_by_day) %}
           {% for day, n in report.downloads_by_day|reverse %}
           <tr>
             <td>{{ day.strftime("%d.%m.%Y") }}</td>
-            <td>{{ n }}</td>
+            <td><strong>{{ n }}</strong></td>
+            <td class="text-secondary">{{ bot_map.get(day, 0) }}</td>
             <td><div style="background:#206bc4;height:10px;border-radius:3px;width:{{ (n * 100 // report.max_day_downloads) if report.max_day_downloads else 0 }}%"></div></td>
           </tr>
           {% endfor %}

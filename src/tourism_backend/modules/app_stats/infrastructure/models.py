@@ -4,20 +4,38 @@ app's error reports."""
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from tourism_backend.db.base import Base, UUIDPrimaryKeyMixin
 
 
 class ApkDownloadDaily(Base):
-    """One row per (Moscow day, source, apk version). No IP, no User-Agent."""
+    """One row per (Moscow day, source, apk version, device, bot flag). No IP, no User-Agent."""
 
     __tablename__ = "apk_download_daily"
+    __table_args__ = (
+        CheckConstraint(
+            "device_kind IN ('android', 'ios', 'desktop', 'other', 'unknown')",
+            name="ck_apk_download_daily_device_kind",
+        ),
+    )
 
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     source: Mapped[str] = mapped_column(String(16), primary_key=True)
     apk_version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    device_kind: Mapped[str] = mapped_column(String(16), primary_key=True, default="unknown")
+    is_bot: Mapped[bool] = mapped_column(Boolean, primary_key=True, default=False)
     count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
