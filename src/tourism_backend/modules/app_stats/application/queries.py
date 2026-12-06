@@ -34,9 +34,12 @@ class StatsReport:
     days: int
     new_from_build: int
     downloads_by_day: list[tuple[date, int]] = field(default_factory=list)
+    bot_downloads_by_day: list[tuple[date, int]] = field(default_factory=list)
     downloads_by_source: list[tuple[str, int]] = field(default_factory=list)
     downloads_by_version: list[tuple[str, int]] = field(default_factory=list)
+    downloads_by_device: list[tuple[str, int]] = field(default_factory=list)
     downloads_total: int = 0
+    bot_downloads_total: int = 0
     share_day: date | None = None
     users_by_version: list[tuple[str, int, int]] = field(
         default_factory=list
@@ -74,6 +77,8 @@ async def build_report(
                     ApkDownloadDaily.day,
                     ApkDownloadDaily.source,
                     ApkDownloadDaily.apk_version,
+                    ApkDownloadDaily.device_kind,
+                    ApkDownloadDaily.is_bot,
                     ApkDownloadDaily.count,
                 ).where(ApkDownloadDaily.day >= start)
             )
@@ -82,18 +87,30 @@ async def build_report(
         .all()
     )
     by_day: dict[date, int] = {}
+    bot_by_day: dict[date, int] = {}
     by_source: dict[str, int] = {}
     by_version: dict[str, int] = {}
-    for day, source, version, count in rows:
-        by_day[day] = by_day.get(day, 0) + count
-        by_source[source] = by_source.get(source, 0) + count
-        by_version[version] = by_version.get(version, 0) + count
+    by_device: dict[str, int] = {}
+    for day, source, version, device_kind, is_bot_row, count in rows:
+        if is_bot_row:
+            bot_by_day[day] = bot_by_day.get(day, 0) + count
+        else:
+            by_day[day] = by_day.get(day, 0) + count
+            by_source[source] = by_source.get(source, 0) + count
+            by_version[version] = by_version.get(version, 0) + count
+            by_device[device_kind] = by_device.get(device_kind, 0) + count
     report.downloads_by_day = [
         (start + timedelta(days=i), by_day.get(start + timedelta(days=i), 0)) for i in range(days)
     ]
+    report.bot_downloads_by_day = [
+        (start + timedelta(days=i), bot_by_day.get(start + timedelta(days=i), 0))
+        for i in range(days)
+    ]
     report.downloads_by_source = sorted(by_source.items(), key=lambda kv: -kv[1])
     report.downloads_by_version = sorted(by_version.items(), key=lambda kv: -kv[1])
+    report.downloads_by_device = sorted(by_device.items(), key=lambda kv: -kv[1])
     report.downloads_total = sum(by_day.values())
+    report.bot_downloads_total = sum(bot_by_day.values())
 
     live_from = today - timedelta(days=USER_ROWS_RETENTION_DAYS - 1)
     fresh_expr = func.count(func.distinct(AppVersionDailyUser.user_id)).filter(
