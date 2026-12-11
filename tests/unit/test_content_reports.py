@@ -139,7 +139,7 @@ async def test_a_report_lands_in_the_queue_and_repeats_do_not_pile_up(
     # Комментарий остаётся опубликованным: жалоба его не скрывает.
     stored = await session.get(ArticleComment, comment.id)
     assert stored is not None
-    assert stored.status == "pending_review"
+    assert stored.status == "published"
 
     await session.execute(delete(ContentReport).where(ContentReport.id == first.id))
     await session.commit()

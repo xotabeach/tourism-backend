@@ -9,10 +9,10 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from tourism_backend.modules.content.application import article_comment_service, article_service
@@ -139,9 +139,7 @@ async def test_the_comment_notification_points_at_the_comment(
         author_user_id=commenter.id,
         payload=ArticleCommentCreateIn(body="Спасибо, пригодилось!"),
     )
-    await article_comment_service.set_comment_status(
-        session, comment_ids=[UUID(str(posted.id))], status="published"
-    )
+    assert posted.status == "published"
 
     notification = await session.scalar(
         select(Notification).where(
@@ -151,3 +149,49 @@ async def test_the_comment_notification_points_at_the_comment(
     assert notification is not None
     assert notification.target_id == article.id
     assert str(notification.anchor_id) == str(posted.id)
+
+
+@pytest.mark.asyncio
+async def test_notification_failure_does_not_leave_a_published_comment(
+    session: AsyncSession, author: User, commenter: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await article_service.create_article_draft(
+        session,
+        author_user_id=author.id,
+        payload=ArticleWriteIn(
+            title="Тропа над морем",
+            blocks=[ArticleBlockIn(block_type="text", text_content="Абзац.")],
+        ),
+    )
+    article = await session.get(Article, created.id)
+    assert article is not None
+    article.status = "published"
+    article.published_at = datetime.now(UTC)
+    await session.commit()
+    article_id = article.id
+    commenter_id = commenter.id
+
+    async def fail_notification(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("Inbox unavailable")
+
+    monkeypatch.setattr(
+        article_comment_service.notifications_service,
+        "create_article_comment_notification",
+        fail_notification,
+    )
+    with pytest.raises(RuntimeError, match="Inbox unavailable"):
+        await article_comment_service.create_article_comment(
+            session,
+            article_id=article_id,
+            author_user_id=commenter_id,
+            payload=ArticleCommentCreateIn(body="Комментарий не должен сохраниться частично"),
+        )
+    await session.rollback()
+    assert (
+        await session.scalar(
+            select(func.count())
+            .select_from(ArticleComment)
+            .where(ArticleComment.article_id == article_id)
+        )
+        == 0
+    )

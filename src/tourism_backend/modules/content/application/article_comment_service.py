@@ -169,12 +169,35 @@ async def create_article_comment(
         author_user_id=author_user_id,
         reply_to_comment_id=payload.reply_to_comment_id,
         body=payload.body,
-        status="pending_review",
+        status="published",
         created_at=now,
         updated_at=now,
     )
     session.add(comment)
+    await session.flush()
+
+    notif = await notifications_service.create_article_comment_notification(
+        session,
+        author_user_id=article.author_user_id,
+        actor_user_id=comment.author_user_id,
+        article_id=article.id,
+        article_title=article.title,
+        anchor_id=comment.id,
+    )
+    # The published text and its inbox entry are one durable operation.
     await session.commit()
+    if notif is not None:
+        await notifications_service.maybe_push_notification(
+            session,
+            get_settings(),
+            user_id=article.author_user_id,
+            kind=notif.kind,
+            title=notif.title,
+            body=notif.body,
+            target_type="article",
+            target_id=article.id,
+            anchor_id=comment.id,
+        )
 
     author = await session.get(User, author_user_id)
     avatars = await media_service.resolve_urls(
@@ -241,14 +264,23 @@ async def set_comment_status(
     now = datetime.now(UTC)
     changed = 0
     for comment in rows:
-        if status in {"published", "rejected"} and comment.status != "pending_review":
+        if status == "published":
+            if comment.status not in {"pending_review", "published"} or (
+                comment.status == "published" and comment.moderated_at is not None
+            ):
+                continue
+        elif status == "rejected":
+            if comment.status not in {"pending_review", "published"}:
+                continue
+        elif comment.status == "deleted":
             continue
+        previous = comment.status
         comment.status = status
         comment.moderated_at = now
         comment.updated_at = now
         changed += 1
 
-        if status != "published":
+        if status != "published" or previous != "pending_review":
             continue
         article = await session.get(Article, comment.article_id)
         if article is None:

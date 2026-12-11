@@ -256,7 +256,7 @@ async def upsert_review(
             reply_to_review_id=target.id if target else None,
             body=payload.body,
             rating=payload.rating,
-            status="pending_review",
+            status="published",
             created_at=now,
             updated_at=now,
         )
@@ -265,6 +265,7 @@ async def upsert_review(
         review = pending
         review.body = payload.body
         review.rating = payload.rating
+        review.status = "published"
         review.moderator_note = None
         review.moderated_at = None
         review.updated_at = now
@@ -285,10 +286,21 @@ async def ensure_own_pending_review(
             PlaceReview.id == review_id,
             PlaceReview.place_id == place_id,
             PlaceReview.author_user_id == author_user_id,
-            PlaceReview.status == "pending_review",
+            PlaceReview.status.in_(("pending_review", "published")),
         )
     )
-    if review is None:
+    if review is None or review.moderated_at is not None:
+        raise AppError(
+            code="review_media_locked",
+            message="Фотографии опубликованного отзыва нельзя изменять",
+            status_code=409,
+        )
+    created = (
+        review.created_at.replace(tzinfo=UTC)
+        if review.created_at.tzinfo is None
+        else review.created_at
+    )
+    if datetime.now(UTC) - created > _DELETE_WINDOW:
         raise AppError(
             code="review_media_locked",
             message="Фотографии опубликованного отзыва нельзя изменять",
@@ -467,7 +479,15 @@ async def set_review_status(
     now = datetime.now(UTC)
     changed = 0
     for review in rows:
-        if status in {"published", "rejected"} and review.status != "pending_review":
+        if status == "published":
+            if review.status not in {"pending_review", "published"} or (
+                review.status == "published" and review.moderated_at is not None
+            ):
+                continue
+        elif status == "rejected":
+            if review.status not in {"pending_review", "published"}:
+                continue
+        elif review.status == "deleted":
             continue
         review.status = status
         review.moderated_at = now

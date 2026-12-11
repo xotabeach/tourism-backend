@@ -248,7 +248,7 @@ async def ensure_own_mutable_review_media(
         review_id=review_id,
         author_user_id=author_user_id,
     )
-    if review.status != "pending_review":
+    if review.status not in {"pending_review", "published"} or review.moderated_at is not None:
         raise AppError(
             code="review_media_locked",
             message="Фотографии опубликованного отзыва нельзя изменять",
@@ -347,9 +347,9 @@ async def upsert_review(
     author_user_id: UUID,
     payload: RouteReviewCreateIn,
 ) -> RouteReviewOut:
-    """Create a new pending review, or update the author's existing pending one.
+    """Publish a comment immediately, reusing an existing pending draft if any.
 
-    Published / rejected reviews are never overwritten — a new pending row is
+    Published / rejected reviews are never overwritten — a new published row is
     created instead so authors can leave multiple comments over time.
     """
     await _ensure_reviewable_route(session, route_id)
@@ -378,7 +378,7 @@ async def upsert_review(
                 status_code=404,
             )
     # Only reuse an existing pending row. Published/rejected rows are left intact
-    # so a second comment creates a new moderation item.
+    # so a second comment creates a new published item.
     pending = await session.scalar(
         select(RouteReview)
         .where(
@@ -392,7 +392,7 @@ async def upsert_review(
     )
     if pending is None and reply_target is None:
         # Words added to stars left after the run go into that same row, so
-        # one person keeps one vote; the text is moderated like any review.
+        # one person keeps one vote; the text is published like any comment.
         pending = await session.scalar(
             select(RouteReview)
             .where(
@@ -405,7 +405,7 @@ async def upsert_review(
             .limit(1)
         )
         if pending is not None:
-            pending.status = "pending_review"
+            pending.status = "published"
     now = datetime.now(UTC)
     if pending is None:
         review = RouteReview(
@@ -414,7 +414,7 @@ async def upsert_review(
             author_user_id=author_user_id,
             body=payload.body,
             rating=payload.rating,
-            status="pending_review",
+            status="published",
             reply_to_review_id=(reply_target.id if reply_target is not None else None),
             created_at=now,
             updated_at=now,
@@ -424,12 +424,66 @@ async def upsert_review(
         review = pending
         review.body = payload.body
         review.rating = payload.rating
+        review.status = "published"
         review.moderator_note = None
         review.moderated_at = None
         review.updated_at = now
 
-    await session.commit()
-    await session.refresh(review)
+    await session.flush()
+
+    route = await session.get(Route, route_id)
+    if route is not None:
+        settings = get_settings()
+        reply_notif = None
+        owner_notif = None
+        if reply_target is not None:
+            reply_notif = await notifications_service.create_review_reply_notification(
+                session,
+                recipient_user_id=reply_target.author_user_id,
+                actor_user_id=review.author_user_id,
+                route_id=route.id,
+                route_name=route.name,
+                anchor_id=review.id,
+            )
+        if route.owner_user_id is not None:
+            owner_notif = await notifications_service.create_route_review_notification(
+                session,
+                owner_user_id=route.owner_user_id,
+                actor_user_id=review.author_user_id,
+                route_id=route.id,
+                route_name=route.name,
+                anchor_id=review.id,
+            )
+        # Keep the new public comment and its inbox entries atomic.
+        await session.commit()
+        await session.refresh(review)
+        if reply_notif is not None and reply_target is not None:
+            await notifications_service.maybe_push_notification(
+                session,
+                settings,
+                user_id=reply_target.author_user_id,
+                kind=reply_notif.kind,
+                title=reply_notif.title,
+                body=reply_notif.body,
+                target_type="route",
+                target_id=route.id,
+                anchor_id=review.id,
+            )
+        if owner_notif is not None and route.owner_user_id is not None:
+            await notifications_service.maybe_push_notification(
+                session,
+                settings,
+                user_id=route.owner_user_id,
+                kind=owner_notif.kind,
+                title=owner_notif.title,
+                body=owner_notif.body,
+                target_type="route",
+                target_id=route.id,
+                anchor_id=review.id,
+            )
+    else:
+        await session.commit()
+        await session.refresh(review)
     author = await session.get(User, author_user_id)
     users = {author_user_id: author} if author is not None else {}
     rank_titles = await _rank_titles(session, list(users.values()))
@@ -738,19 +792,25 @@ async def set_review_status(
     now = datetime.now(UTC)
     changed = 0
     for review in rows:
-        if status in {"published", "rejected"} and review.status != "pending_review":
+        if status == "published":
+            if review.status not in {"pending_review", "published"} or (
+                review.status == "published" and review.moderated_at is not None
+            ):
+                continue
+        elif status == "rejected":
+            if review.status not in {"pending_review", "published"}:
+                continue
+        elif review.status == "deleted":
             continue
         previous = review.status
         review.status = status
         review.moderated_at = now
         review.updated_at = now
         changed += 1
-        if previous != "pending_review":
-            continue
         route = await session.get(Route, review.route_id)
         if route is None:
             continue
-        if status == "published":
+        if status == "published" and previous == "pending_review":
             if review.reply_to_review_id is not None:
                 reply_target = await session.get(RouteReview, review.reply_to_review_id)
                 if reply_target is not None:
@@ -814,7 +874,7 @@ async def set_review_status(
                 target_id=route.id,
                 anchor_id=review.id,
             )
-        elif status == "rejected":
+        elif status == "rejected" and previous in {"pending_review", "published"}:
             author_notif = await notifications_service.create_review_moderation_notification(
                 session,
                 author_user_id=review.author_user_id,
