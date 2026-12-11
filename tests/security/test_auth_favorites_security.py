@@ -116,6 +116,10 @@ async def test_otp_flow_and_me(live_client: AsyncClient) -> None:
     body = me.json()
     assert body["display_name"] == "Никита"
     assert body["phone"] == phone
+    # New profiles use the bundled illustration and character portrait. A
+    # random catalogue photo must never override either client fallback.
+    assert body["cover_url"] is None
+    assert body["avatar_url"] is None
     assert "access_token" not in me.text
 
 
