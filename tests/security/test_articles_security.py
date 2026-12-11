@@ -365,13 +365,19 @@ async def test_comment_requires_auth_and_starts_unmoderated(live_client: AsyncCl
         headers=_auth(reader),
     )
     assert created.status_code == 201, created.text
-    assert created.json()["status"] == "pending_review"
+    assert created.json()["status"] == "published"
 
 
 @pytest.mark.asyncio
-async def test_pending_comment_is_visible_only_to_its_own_author(
+async def test_new_comment_is_visible_immediately_and_hidden_if_rejected(
     live_client: AsyncClient,
 ) -> None:
+    from uuid import UUID
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from tourism_backend.modules.content.application import article_comment_service
+
     author = await _login(live_client)
     article = await _publish(live_client, author)
     reader = await _login(live_client, name="Читатель")
@@ -379,14 +385,25 @@ async def test_pending_comment_is_visible_only_to_its_own_author(
 
     posted = await live_client.post(
         f"/api/v1/articles/{article['id']}/comments",
-        json={"body": "Жду модерации"},
+        json={"body": "Виден сразу без модерации"},
         headers=_auth(reader),
     )
     comment_id = posted.json()["id"]
 
-    # Its author sees it, or posting would look broken.
-    own = await live_client.get(f"/api/v1/articles/{article['id']}/comments", headers=_auth(reader))
-    assert comment_id in {item["id"] for item in own.json()["items"]}
+    for headers in ({}, _auth(reader), _auth(stranger)):
+        listed = await live_client.get(
+            f"/api/v1/articles/{article['id']}/comments", headers=headers
+        )
+        assert comment_id in {item["id"] for item in listed.json()["items"]}
+
+    engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
+    session_maker = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_maker() as session:
+        changed = await article_comment_service.set_comment_status(
+            session, comment_ids=[UUID(comment_id)], status="rejected"
+        )
+        assert changed == 1
+    await engine.dispose()
 
     for headers in ({}, _auth(stranger)):
         other = await live_client.get(f"/api/v1/articles/{article['id']}/comments", headers=headers)

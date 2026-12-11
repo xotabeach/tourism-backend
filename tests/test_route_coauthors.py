@@ -13,6 +13,7 @@ from test_route_publication_integration import (  # noqa: F401
     publication_context,
 )
 from tourism_backend.modules.media.infrastructure.models import MediaAttachment
+from tourism_backend.modules.routes.application import coauthors
 from tourism_backend.modules.routes.infrastructure.models import Route
 
 API = "/api/v1"
@@ -114,6 +115,15 @@ async def test_the_route_goes_to_review_when_every_author_agreed(
         mine = await client.get(f"{API}/routes/mine", headers=andrey[1])
         assert route_id in [item["id"] for item in mine.json()["items"]]
 
+        # Saving the exact same draft content right before submit must preserve
+        # the owner's earlier consent instead of resetting it.
+        noop_save = await client.post(
+            f"{API}/routes/drafts",
+            headers=andrey[1],
+            json=_draft(place_ids[:2], route_id=route_id),
+        )
+        assert noop_save.status_code == 200, noop_save.text
+
         second = await client.post(f"{API}/routes/{route_id}/submit", headers=andrey[1])
         assert second.status_code == 200, second.text
         assert second.json()["awaiting_coauthors"] is False
@@ -152,6 +162,65 @@ async def test_an_edit_after_a_consent_asks_everyone_again(
         assert agreed.json()["awaiting_coauthors"] is True
         sent = await client.post(f"{API}/routes/{route_id}/submit", headers=owner[1])
         assert sent.json()["publication_status"] == "pending_review"
+    finally:
+        await _cleanup(app, route_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_axis", [None, "lat", "lng"])
+async def test_author_point_coordinates_are_part_of_the_consented_version(
+    publication_context: tuple[AsyncClient, Any],  # noqa: F811
+    changed_axis: str | None,
+) -> None:
+    client, app = publication_context
+    owner = await _person(client)
+    andrey = await _person(client)
+    await _friends(client, owner, andrey)
+    place_ids = await _places(client, 2)
+    route_id = await _route(client, owner[1], place_ids)
+    point = {
+        "id": str(uuid4()),
+        "name": "Родник у тропы",
+        "kind": "spring",
+        "lat": 44.47,
+        "lng": 34.1,
+    }
+    payload = {
+        **_draft([place_ids[0], point["id"], place_ids[1]], route_id=route_id),
+        "author_points": [point],
+    }
+    try:
+        saved = await client.post(f"{API}/routes/drafts", headers=owner[1], json=payload)
+        assert saved.status_code == 200, saved.text
+        invited = await client.put(
+            f"{API}/routes/{route_id}/coauthors",
+            headers=owner[1],
+            json={"user_ids": [andrey[0]]},
+        )
+        assert invited.status_code == 200, invited.text
+        # Isolate save invalidation from the separate route-submission checks.
+        async with app.state.session_factory() as session:
+            route = await session.get(Route, UUID(route_id))
+            await coauthors.record_consent(session, route, UUID(owner[0]))
+            await coauthors.record_consent(session, route, UUID(andrey[0]))
+            await session.commit()
+        edited_point = dict(point)
+        if changed_axis is not None:
+            edited_point[changed_axis] = float(edited_point[changed_axis]) + 0.001
+        saved = await client.post(
+            f"{API}/routes/drafts",
+            headers=andrey[1],
+            json={**payload, "author_points": [edited_point]},
+        )
+        assert saved.status_code == 200, saved.text
+        page = await client.get(f"{API}/routes/{route_id}/editable", headers=owner[1])
+        assert page.status_code == 200, page.text
+        data = page.json()
+        assert data["owner_consented"] is (changed_axis is None)
+        assert data["coauthors"][0]["consented"] is (changed_axis is None)
+        actual_point = next(p for p in data["places"] if p["id"] == point["id"])
+        assert actual_point["lat"] == pytest.approx(edited_point["lat"])
+        assert actual_point["lng"] == pytest.approx(edited_point["lng"])
     finally:
         await _cleanup(app, route_id)
 

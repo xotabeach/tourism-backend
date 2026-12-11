@@ -62,16 +62,16 @@ async def test_place_reviews_are_separate_moderated_targets(
     assert created.status_code == 200, created.text
     review = created.json()
     assert review["place_id"] == place_id
-    assert review["status"] == "pending_review"
+    assert review["status"] == "published"
 
-    updated = await live_client.post(
+    second = await live_client.post(
         f"/api/v1/places/{place_id}/reviews",
         headers=headers,
         json={"body": "Отличный вид после дождя", "rating": 4},
     )
-    assert updated.status_code == 200, updated.text
-    assert updated.json()["id"] == review["id"]
-    assert updated.json()["body"] == "Отличный вид после дождя"
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] != review["id"]
+    assert second.json()["body"] == "Отличный вид после дождя"
 
     image_buffer = io.BytesIO()
     Image.new("RGB", (24, 24), color=(65, 140, 210)).save(
@@ -97,7 +97,7 @@ async def test_place_reviews_are_separate_moderated_targets(
     assert duplicate.json()["id"] == uploaded.json()["id"]
 
     public_before = await live_client.get(f"/api/v1/places/{place_id}/reviews")
-    assert all(item["id"] != review["id"] for item in public_before.json()["items"])
+    assert any(item["id"] == review["id"] for item in public_before.json()["items"])
     mine = await live_client.get("/api/v1/me/place-reviews", headers=headers)
     assert any(item["id"] == review["id"] for item in mine.json()["items"])
 
@@ -146,7 +146,7 @@ async def test_place_reviews_are_separate_moderated_targets(
     assert reply.status_code == 200, reply.text
     assert reply.json()["reply_to"]["review_id"] == review["id"]
 
-    updated_reply = await live_client.post(
+    second_reply = await live_client.post(
         f"/api/v1/places/{place_id}/reviews",
         headers=headers,
         json={
@@ -155,8 +155,8 @@ async def test_place_reviews_are_separate_moderated_targets(
             "reply_to_review_id": review["id"],
         },
     )
-    assert updated_reply.status_code == 200, updated_reply.text
-    assert updated_reply.json()["id"] == reply.json()["id"]
+    assert second_reply.status_code == 200, second_reply.text
+    assert second_reply.json()["id"] != reply.json()["id"]
 
     deleted = await live_client.delete(
         f"/api/v1/places/{place_id}/reviews/{reply.json()['id']}",
@@ -213,13 +213,13 @@ async def test_place_review_service_lifecycle(live_client: AsyncClient) -> None:
         )
         assert pending.body == "Тихо и красиво"
 
-        updated = await place_review_service.upsert_review(
+        second_created = await place_review_service.upsert_review(
             session,
             place_id=place.id,
             author_user_id=user.id,
             payload=PlaceReviewCreateIn(body="Тихо, красиво и чисто", rating=4),
         )
-        assert updated.id == created.id
+        assert second_created.id != created.id
         mine = await place_review_service.list_my_reviews(
             session,
             author_user_id=user.id,
@@ -374,12 +374,12 @@ async def test_review_requires_auth_and_hides_pending(live_client: AsyncClient) 
         json={"body": "<script>alert(1)</script> красивый вид", "rating": 4},
     )
     assert xss.status_code == 200, xss.text
-    assert xss.json()["status"] == "pending_review"
+    assert xss.json()["status"] == "published"
     assert "<script>" in xss.json()["body"]
 
-    listed = await live_client.get(f"/api/v1/routes/{route_id}/reviews")
+    listed = await live_client.get(f"/api/v1/routes/{route_id}/reviews", params={"limit": 100})
     assert listed.status_code == 200
-    assert all(item["id"] != xss.json()["id"] for item in listed.json()["items"])
+    assert any(item["id"] == xss.json()["id"] for item in listed.json()["items"])
 
     mine = await live_client.get("/api/v1/me/reviews", headers=headers)
     assert mine.status_code == 200
@@ -427,6 +427,14 @@ async def test_approve_review_notifies_owner_and_inbox_is_private(
     assert created.status_code == 200, created.text
     review_id = UUID(created.json()["id"])
 
+    immediate_inbox = await live_client.get("/api/v1/me/notifications", headers=owner_headers)
+    immediate = [
+        n
+        for n in immediate_inbox.json()["items"]
+        if n["kind"] == "route_review" and n["anchor_id"] == str(review_id)
+    ]
+    assert len(immediate) == 1
+
     async with session_maker() as session:
         changed = await set_review_status(
             session,
@@ -455,14 +463,21 @@ async def test_approve_review_notifies_owner_and_inbox_is_private(
     assert inbox.status_code == 200
     assert inbox.json()["unread_count"] >= 1
     assert any(n["id"] == notif_id for n in inbox.json()["items"])
+    assert (
+        len(
+            [
+                n
+                for n in inbox.json()["items"]
+                if n["kind"] == "route_review" and n["anchor_id"] == str(review_id)
+            ]
+        )
+        == 1
+    )
+    assert immediate[0]["id"] == notif_id
 
     foreign = await live_client.get("/api/v1/me/notifications", headers=author_headers)
     assert foreign.status_code == 200
     assert all(n["id"] != notif_id for n in foreign.json()["items"])
-    assert any(
-        n["kind"] == "review_published" and n["target_id"] == route_id
-        for n in foreign.json()["items"]
-    )
 
     public = await live_client.get(f"/api/v1/routes/{route_id}/reviews")
     assert public.status_code == 200
@@ -683,6 +698,10 @@ async def test_reject_review_notifies_author_not_owner(live_client: AsyncClient)
     assert created.status_code == 200
     review_id = UUID(created.json()["id"])
 
+    after_create = await live_client.get("/api/v1/me/notifications", headers=owner_headers)
+    count_after_create = after_create.json()["unread_count"]
+    assert count_after_create >= before_count
+
     async with session_maker() as session:
         changed = await set_review_status(
             session,
@@ -694,7 +713,7 @@ async def test_reject_review_notifies_author_not_owner(live_client: AsyncClient)
     await engine.dispose()
 
     after = await live_client.get("/api/v1/me/notifications", headers=owner_headers)
-    assert after.json()["unread_count"] == before_count
+    assert after.json()["unread_count"] == count_after_create
     author_inbox = await live_client.get("/api/v1/me/notifications", headers=author_headers)
     assert author_inbox.status_code == 200
     assert any(
@@ -826,26 +845,29 @@ async def test_second_review_keeps_published_and_creates_pending(
     assert second.status_code == 200, second.text
     second_id = second.json()["id"]
     assert second_id != str(first_id)
-    assert second.json()["status"] == "pending_review"
+    assert second.json()["status"] == "published"
 
-    public = await live_client.get(f"/api/v1/routes/{route_id}/reviews")
+    public = await live_client.get(f"/api/v1/routes/{route_id}/reviews", params={"limit": 100})
     assert public.status_code == 200
     published_item = next(item for item in public.json()["items"] if item["id"] == str(first_id))
     assert published_item["body"] == "Первый отзыв автора на маршрут"
-    assert all(item["id"] != second_id for item in public.json()["items"])
+    second_item = next(item for item in public.json()["items"] if item["id"] == second_id)
+    assert second_item["body"] == "Второй отзыв без перезаписи первого"
 
-    # Updating while pending keeps the same pending row.
+    # A third review creates another published row without overwriting earlier ones.
     again = await live_client.post(
         f"/api/v1/routes/{route_id}/reviews",
         headers=headers,
-        json={"body": "Правка pending без новой строки", "rating": 3},
+        json={"body": "Третий отзыв отдельной строкой", "rating": 3},
     )
     assert again.status_code == 200
-    assert again.json()["id"] == second_id
-    assert again.json()["body"] == "Правка pending без новой строки"
+    assert again.json()["id"] != second_id
+    assert again.json()["body"] == "Третий отзыв отдельной строкой"
 
-    # Published row must stay untouched after pending edits.
-    public_after = await live_client.get(f"/api/v1/routes/{route_id}/reviews")
+    # Earlier published row must stay untouched.
+    public_after = await live_client.get(
+        f"/api/v1/routes/{route_id}/reviews", params={"limit": 100}
+    )
     still = next(item for item in public_after.json()["items"] if item["id"] == str(first_id))
     assert still["body"] == "Первый отзыв автора на маршрут"
     assert still["status"] == "published"
@@ -905,6 +927,14 @@ async def test_review_reply_keeps_quote_and_notifies_target_after_moderation(
     assert reply.json()["reply_to"]["review_id"] == str(original_id)
     assert reply.json()["reply_to"]["body"] == "Исходный отзыв для ответа"
 
+    immediate_inbox = await live_client.get("/api/v1/me/notifications", headers=target_headers)
+    immediate = [
+        n
+        for n in immediate_inbox.json()["items"]
+        if n["kind"] == "review_reply" and n["anchor_id"] == reply.json()["id"]
+    ]
+    assert len(immediate) == 1
+
     invalid = await live_client.post(
         f"/api/v1/routes/{route_id}/reviews",
         headers=responder_headers,
@@ -943,6 +973,17 @@ async def test_review_reply_keeps_quote_and_notifies_target_after_moderation(
     # BACKEND-67: the app opens the route right at the reply.
     reply_item = next(item for item in inbox.json()["items"] if item["kind"] == "review_reply")
     assert reply_item["anchor_id"] == reply.json()["id"]
+    assert (
+        len(
+            [
+                n
+                for n in inbox.json()["items"]
+                if n["kind"] == "review_reply" and n["anchor_id"] == reply.json()["id"]
+            ]
+        )
+        == 1
+    )
+    assert reply_item["id"] == immediate[0]["id"]
 
 
 @pytest.mark.asyncio
@@ -1250,12 +1291,12 @@ async def test_star_rating_after_the_run_and_walked_badge(live_client: AsyncClie
     assert mine[0]["rating"] == 2
     assert mine[0]["author_completed_route"] is True
 
-    # Words added later go into the same row and wait for moderation.
+    # Words added later go into the same row and are published immediately.
     worded = await live_client.post(
         reviews_url, json={"rating": 3, "body": "Хороший маршрут"}, headers=headers
     )
     assert worded.json()["id"] == body["id"]
-    assert worded.json()["status"] == "pending_review"
+    assert worded.json()["status"] == "published"
     assert worded.json()["body"] == "Хороший маршрут"
 
     # A reply still needs words.
