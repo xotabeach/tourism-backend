@@ -517,24 +517,72 @@ async def save_user_route_draft(
             owner_user_id=owner_user_id,
         )
         _reject_stale_draft_save(route, payload.expected_updated_at)
-        # Every author agrees to the version that is sent (spec 11c, D7).
-        await coauthors.reset_consents(session, public)
+        existing_stop_rows = (
+            await session.execute(
+                select(RouteStop.place_id, RouteStop.note)
+                .where(RouteStop.route_id == route.id)
+                .order_by(RouteStop.position)
+            )
+        ).all()
+        existing_place_ids = [row.place_id for row in existing_stop_rows]
+        # Notes ride along by place when an older app does not send them.
+        previous_notes = {
+            row.place_id: row.note for row in existing_stop_rows if row.note is not None
+        }
+        existing_acc = route.accessibility if isinstance(route.accessibility, dict) else {}
+        existing_author_places = (
+            {
+                row.Place.id: row
+                for row in (
+                    await session.execute(
+                        select(
+                            Place,
+                            ST_Y(cast(Place.location, Geometry)).label("lat"),
+                            ST_X(cast(Place.location, Geometry)).label("lng"),
+                        ).where(Place.id.in_(author_ids))
+                    )
+                ).all()
+            }
+            if author_ids
+            else {}
+        )
+        author_points_unchanged = all(
+            (existing := existing_author_places.get(point.id)) is not None
+            and existing.Place.author_route_id == public.id
+            and existing.Place.publication_status == "route_only"
+            and existing.Place.name == point.name
+            and existing.Place.author_point_kind == point.kind
+            and existing.lat == point.lat
+            and existing.lng == point.lng
+            for point in payload.author_points
+        )
+        next_notes = payload.stop_notes if payload.stop_notes is not None else previous_notes
+        next_day_breaks = (
+            ([str(pid) for pid in payload.day_breaks] or None)
+            if payload.day_breaks is not None
+            else route.day_breaks
+        )
+        difficulty_unchanged = bool(payload.difficulty_manual) == bool(
+            route.difficulty_manual
+        ) and (not payload.difficulty_manual or payload.difficulty == route.difficulty_level)
+        content_unchanged = (
+            route.name == payload.name
+            and (route.description or "") == (payload.description or "")
+            and existing_place_ids == list(payload.place_ids)
+            and existing_acc.get("travel_pace", "calm") == payload.pace
+            and list(existing_acc.get("filters") or []) == list(payload.filters)
+            and next_day_breaks == route.day_breaks
+            and next_notes == previous_notes
+            and difficulty_unchanged
+            and author_points_unchanged
+        )
+        if not content_unchanged:
+            # Every author agrees to the version that is sent (spec 11c, D7).
+            await coauthors.reset_consents(session, public)
         # «Сохранить» on an edit is a draft of the version: it goes to the
         # moderator only when the author sends it, and saving again takes a
         # waiting edit back out of the queue (D17).
         previous_status = "draft" if route is not public else route.publication_status
-        # Notes ride along by place when an older app does not send them.
-        previous_notes = {
-            row.place_id: row.note
-            for row in (
-                await session.execute(
-                    select(RouteStop.place_id, RouteStop.note).where(
-                        RouteStop.route_id == route.id, RouteStop.note.is_not(None)
-                    )
-                )
-            ).all()
-            if row.note is not None
-        }
         await session.execute(delete(RouteStop).where(RouteStop.route_id == route.id))
 
     route.region_id = region_id
