@@ -25,6 +25,7 @@ class Session:
                 ("aa owner", "+79001234567", False, 100, True),
                 ("aa traveller", "+79001234568", False, 50, False),
                 ("aa reviewer", "+70000000038", False, 900, True),
+                ("aa synthetic", "+70000000039", False, 200, False),
                 ("aa editorial", "+79000000000", True, 0, False),
             ],
         )
@@ -54,8 +55,8 @@ async def test_search_filters_reviewer_in_both_rows_and_total_but_keeps_owners(m
     session = Session()
     try:
         out = await public_service.search_public_users(session, query="aa", limit=20)
-        assert out.total == 3
-        assert session.results == [{"aa owner", "aa traveller", "aa editorial"}] * 2
+        assert out.total == 4
+        assert session.results == [{"aa owner", "aa traveller", "aa editorial", "aa synthetic"}] * 2
     finally:
         session.db.close()
 
@@ -66,8 +67,8 @@ async def test_leaderboard_rows_and_total_exclude_only_reviewer_and_existing_sys
     session = Session()
     try:
         out = await public_service.list_leaderboard(session, limit=20, offset=0)
-        assert out.total == 2
-        assert session.results == [{"aa owner", "aa traveller"}] * 2
+        assert out.total == 3
+        assert session.results == [{"aa owner", "aa traveller", "aa synthetic"}] * 2
     finally:
         session.db.close()
 
@@ -75,7 +76,7 @@ async def test_leaderboard_rows_and_total_exclude_only_reviewer_and_existing_sys
 async def test_reviewer_points_do_not_shift_real_travellers_leaderboard_place():
     session = Session()
     try:
-        assert await public_service._leaderboard_place(session, 10) == 3
-        assert session.results == [{"aa owner", "aa traveller"}]
+        assert await public_service._leaderboard_place(session, 10) == 4
+        assert session.results == [{"aa owner", "aa traveller", "aa synthetic"}]
     finally:
         session.db.close()
