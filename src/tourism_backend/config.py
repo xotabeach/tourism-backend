@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     # Keeps the generated OTP readable for local/test troubleshooting.
     # None = auto (True for local/test). Refused in staging/production.
     auth_otp_store_debug_code: bool | None = None
+    # Demo account for store reviewers (RuStore): this phone signs in with the
+    # fixed code and no SMS is ever sent to it. Both must be set to enable it.
+    review_account_phone: str | None = None
+    review_account_code: str | None = None
 
     # OTP delivery. ``stub`` acknowledges jobs without a network call and is
     # deliberately the default for local/test and for a safe first deploy.
