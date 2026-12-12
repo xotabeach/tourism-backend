@@ -7,9 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tourism_backend.api.errors import AppError
 from tourism_backend.config import Settings
-from tourism_backend.modules.identity.application import (
-    default_profile_media,
-)
 from tourism_backend.modules.identity.application.crypto import (
     digest_otp,
     digest_token,
@@ -340,7 +337,6 @@ async def verify_otp(
     now = datetime.now(UTC)
 
     user = existing_user
-    is_new = user is None
     if user is None:
         user = User(
             id=uuid4(),
@@ -357,8 +353,6 @@ async def verify_otp(
             user.personal_data_accepted_at = user.personal_data_accepted_at or now
 
     await session.flush()
-    if is_new:
-        await default_profile_media.ensure_default_user_media(session, user.id)
     return await _issue_tokens(
         session,
         user=user,
