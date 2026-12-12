@@ -3,7 +3,7 @@ from functools import lru_cache
 from string import Formatter
 from typing import Literal
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _LOCAL_PLACEHOLDER_MARKERS = (
@@ -69,6 +69,32 @@ class Settings(BaseSettings):
     # Keeps the generated OTP readable for local/test troubleshooting.
     # None = auto (True for local/test). Refused in staging/production.
     auth_otp_store_debug_code: bool | None = None
+    # Opt-in store-review access, restricted to non-routable synthetic numbers.
+    review_account_enabled: bool = False
+    review_account_phone: str | None = Field(default=None, pattern=r"^\+7000000[0-9]{4}$")
+    review_account_code: SecretStr | None = None
+
+    @field_validator("review_account_phone", "review_account_code", mode="before")
+    @classmethod
+    def _empty_review_setting(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("review_account_code")
+    @classmethod
+    def _review_code(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            code = value.get_secret_value()
+            if len(code) != 4 or any(char not in "0123456789" for char in code):
+                raise ValueError("Review code must contain four ASCII digits")
+        return value
+
+    @model_validator(mode="after")
+    def _review_config(self) -> "Settings":
+        if bool(self.review_account_phone) != bool(self.review_account_code):
+            raise ValueError("Review phone and code must be configured together")
+        if self.review_account_enabled and not self.review_account_phone:
+            raise ValueError("Enabled review account requires phone and code")
+        return self
 
     # OTP delivery. ``stub`` acknowledges jobs without a network call and is
     # deliberately the default for local/test and for a safe first deploy.
