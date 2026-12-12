@@ -3,7 +3,7 @@ from hmac import compare_digest
 from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tourism_backend.api.errors import AppError
@@ -113,10 +113,19 @@ async def start_otp(
 
 def _is_review_phone(settings: Settings, phone: str) -> bool:
     return bool(
-        settings.review_account_phone
+        settings.review_account_enabled
+        and settings.review_account_phone
         and settings.review_account_code
         and phone == settings.review_account_phone
     )
+
+
+def _is_reserved_review_phone(phone: str) -> bool:
+    return phone.startswith("+7000000")
+
+
+def _invalid_review_login() -> AppError:
+    return AppError(code="otp_invalid", message="Invalid or expired code", status_code=400)
 
 
 async def request_otp(
@@ -127,21 +136,22 @@ async def request_otp(
     *,
     client_ip: str,
 ) -> None:
-    if _is_review_phone(settings, payload.phone):
-        # Store reviewer account: the code is fixed, nothing is sent.
-        return
     await _rate_limit(
         redis,
         key=f"auth:otp:req:ip:{client_ip}",
         limit=_RATE_REQUEST_LIMIT,
-        bypass=settings.otp_accept_any_enabled,
+        bypass=settings.otp_accept_any_enabled and not _is_reserved_review_phone(payload.phone),
     )
     await _rate_limit(
         redis,
         key=f"auth:otp:req:phone:{payload.phone}",
         limit=_RATE_REQUEST_LIMIT,
-        bypass=settings.otp_accept_any_enabled,
+        bypass=settings.otp_accept_any_enabled and not _is_reserved_review_phone(payload.phone),
     )
+
+    # Reserved synthetic numbers never enter SMS delivery, even while disabled.
+    if _is_reserved_review_phone(payload.phone):
+        return
 
     service = await session.scalar(
         select(User.id).where(User.phone_e164 == payload.phone, User.is_system_account.is_(True))
@@ -277,14 +287,26 @@ async def verify_otp(
         redis,
         key=f"auth:otp:verify:ip:{client_ip}",
         limit=_RATE_VERIFY_LIMIT,
-        bypass=settings.otp_accept_any_enabled,
+        bypass=settings.otp_accept_any_enabled and not _is_reserved_review_phone(payload.phone),
     )
     await _rate_limit(
         redis,
         key=f"auth:otp:verify:phone:{payload.phone}",
         limit=_RATE_VERIFY_LIMIT,
-        bypass=settings.otp_accept_any_enabled,
+        bypass=settings.otp_accept_any_enabled and not _is_reserved_review_phone(payload.phone),
     )
+
+    review_login = _is_reserved_review_phone(payload.phone)
+    if review_login:
+        secret = settings.review_account_code
+        if (
+            not _is_review_phone(settings, payload.phone)
+            or secret is None
+            or not compare_digest(payload.code.encode(), secret.get_secret_value().encode())
+        ):
+            raise _invalid_review_login()
+        # Serialize first sign-ins: a missing row cannot be locked FOR UPDATE.
+        await session.execute(text("SELECT pg_advisory_xact_lock(23184917365232197)"))
 
     existing_user = await session.scalar(
         select(User).where(User.phone_e164 == payload.phone).limit(1)
@@ -301,26 +323,25 @@ async def verify_otp(
             status_code=400,
         )
 
-    review_login = (
-        _is_review_phone(settings, payload.phone)
-        and settings.review_account_code is not None
-        and compare_digest(payload.code.encode(), settings.review_account_code.encode())
-    )
     if review_login:
         now = datetime.now(UTC)
         user = existing_user
         if user is None:
             user = User(
                 id=uuid4(),
-                display_name="Проверяющий",
+                display_name="Проверяющий RuStore",
                 phone_e164=payload.phone,
+                is_internal_account=True,
+                is_system_account=False,
+                is_expert=False,
                 privacy_accepted_at=now,
                 personal_data_accepted_at=now,
             )
             session.add(user)
             await session.flush()
-            await default_profile_media.ensure_default_user_media(session, user.id)
         else:
+            if not user.is_internal_account or user.is_system_account or user.is_expert:
+                raise _invalid_review_login()
             if payload.privacy_accepted:
                 user.privacy_accepted_at = user.privacy_accepted_at or now
             if payload.personal_data_accepted:
@@ -633,6 +654,11 @@ async def request_phone_change(
     if user is None:
         raise AppError(code="unauthorized", message="Authentication required", status_code=401)
 
+    if _is_reserved_review_phone(payload.phone) or _is_reserved_review_phone(user.phone_e164):
+        raise AppError(
+            code="phone_unavailable", message="This phone number cannot be changed", status_code=400
+        )
+
     if payload.phone == user.phone_e164:
         raise AppError(
             code="phone_unchanged",
@@ -749,6 +775,11 @@ async def verify_phone_change(
     user = await session.get(User, user_id)
     if user is None:
         raise AppError(code="unauthorized", message="Authentication required", status_code=401)
+
+    if _is_reserved_review_phone(payload.phone) or _is_reserved_review_phone(user.phone_e164):
+        raise AppError(
+            code="phone_unavailable", message="This phone number cannot be changed", status_code=400
+        )
 
     # Serialize attempts and consumption of the same one-time challenge.
     result = await session.execute(

@@ -64,6 +64,7 @@ async def _leaderboard_place(session: AsyncSession, points: int) -> int:
                 User.travel_points > points,
                 or_(User.rank_id.is_(None), User.rank_id != EXPERT_RANK_ID),
                 User.is_system_account.is_(False),
+                ~and_(User.is_internal_account.is_(True), User.phone_e164.like("+7000000%")),
             )
         )
         or 0
@@ -112,7 +113,9 @@ async def _public_user(
         if place is not None
         else (
             None
-            if user.is_expert or user.is_system_account
+            if user.is_expert
+            or user.is_system_account
+            or (user.is_internal_account and user.phone_e164.startswith("+7000000"))
             else await _leaderboard_place(session, user.travel_points)
         ),
         liked_by_me=liked_by_me,
@@ -268,7 +271,10 @@ async def search_public_users(
     if len(cleaned) < 2:
         return PublicUserListOut(items=[], total=0)
 
-    predicate = User.display_name.ilike(f"%{cleaned}%")
+    predicate = and_(
+        User.display_name.ilike(f"%{cleaned}%"),
+        ~and_(User.is_internal_account.is_(True), User.phone_e164.like("+7000000%")),
+    )
     total = int(await session.scalar(select(func.count()).select_from(User).where(predicate)) or 0)
     users = list(
         (
@@ -322,6 +328,7 @@ async def list_leaderboard(
     non_expert = and_(
         or_(User.rank_id.is_(None), User.rank_id != EXPERT_RANK_ID),
         User.is_system_account.is_(False),
+        ~and_(User.is_internal_account.is_(True), User.phone_e164.like("+7000000%")),
     )
     total = int(await session.scalar(select(func.count()).select_from(User).where(non_expert)) or 0)
     users = list(
