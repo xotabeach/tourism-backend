@@ -16,7 +16,7 @@ from tourism_backend.modules.identity.application import service
 from tourism_backend.modules.identity.application.schemas import OtpRequestIn, OtpVerifyIn
 from tourism_backend.modules.identity.infrastructure.models import AuthOtpChallenge, User
 
-PHONE = "+79990001234"
+PHONE = "+70000000038"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 
@@ -46,7 +46,9 @@ def _verify(code: str) -> OtpVerifyIn:
 
 @pytest.mark.asyncio
 async def test_review_account_signs_in_with_the_fixed_code_only(session: AsyncSession) -> None:
-    settings = Settings(review_account_phone=PHONE, review_account_code="4821")
+    settings = Settings(
+        review_account_enabled=True, review_account_phone=PHONE, review_account_code="4821"
+    )
     redis: Any = _Redis()
 
     await service.request_otp(
@@ -68,7 +70,7 @@ async def test_review_account_signs_in_with_the_fixed_code_only(session: AsyncSe
 
 @pytest.mark.asyncio
 async def test_review_account_is_off_unless_configured(session: AsyncSession) -> None:
-    settings = Settings(review_account_phone=PHONE)
+    settings = Settings(review_account_phone=PHONE, review_account_code="4821")
     with pytest.raises(AppError):
         await service.verify_otp(
             session,
