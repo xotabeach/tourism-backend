@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from hmac import compare_digest
 from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
@@ -113,6 +114,14 @@ async def start_otp(
     )
 
 
+def _is_review_phone(settings: Settings, phone: str) -> bool:
+    return bool(
+        settings.review_account_phone
+        and settings.review_account_code
+        and phone == settings.review_account_phone
+    )
+
+
 async def request_otp(
     session: AsyncSession,
     redis: Redis,
@@ -121,6 +130,9 @@ async def request_otp(
     *,
     client_ip: str,
 ) -> None:
+    if _is_review_phone(settings, payload.phone):
+        # Store reviewer account: the code is fixed, nothing is sent.
+        return
     await _rate_limit(
         redis,
         key=f"auth:otp:req:ip:{client_ip}",
@@ -290,6 +302,34 @@ async def verify_otp(
             code="consents_required",
             message="Privacy and personal data consents are required",
             status_code=400,
+        )
+
+    review_login = (
+        _is_review_phone(settings, payload.phone)
+        and settings.review_account_code is not None
+        and compare_digest(payload.code.encode(), settings.review_account_code.encode())
+    )
+    if review_login:
+        now = datetime.now(UTC)
+        user = existing_user
+        if user is None:
+            user = User(
+                id=uuid4(),
+                display_name="Проверяющий",
+                phone_e164=payload.phone,
+                privacy_accepted_at=now,
+                personal_data_accepted_at=now,
+            )
+            session.add(user)
+            await session.flush()
+            await default_profile_media.ensure_default_user_media(session, user.id)
+        else:
+            if payload.privacy_accepted:
+                user.privacy_accepted_at = user.privacy_accepted_at or now
+            if payload.personal_data_accepted:
+                user.personal_data_accepted_at = user.personal_data_accepted_at or now
+        return await _issue_tokens(
+            session, user=user, settings=settings, device_label=payload.device_label
         )
 
     # Serialize attempts and consumption of the same one-time challenge.
